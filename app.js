@@ -236,7 +236,8 @@ function handle(data,fromId,conn){
   }
 }
 const unread=new Set();
-function markUnread(chan){unread.add(chan);renderChannels()}
+function markUnread(chan){unread.add(chan);renderChannels();syncChatBadge()}
+function syncChatBadge(){const b=$("#mnav-chat-badge");if(!b)return;b.textContent=unread.size>9?"9+":String(unread.size);b.classList.toggle("hidden",!unread.size)}
 
 /* ---------- Demo mode (local exploration, simulated members) ---------- */
 const DEMO_BOTS=[{id:"bot1",name:"سارة",color:COLORS[4],status:"تلعب 🎮",presence:"on",role:"admin"},{id:"bot2",name:"يوسف",color:COLORS[1],status:"متصل",presence:"on",role:"member"},{id:"bot3",name:"نور",color:COLORS[2],status:"بعيد",presence:"away",role:"member"}];
@@ -267,7 +268,7 @@ function demoReceive(obj){
 
 /* ---------- Rendering ---------- */
 function renderRail(){
-  $("#rail-servers").innerHTML=servers.map(s=>`<button class="rail-btn server ${cur&&s.code===cur.code?"active":""}" data-code="${s.code}" style="background:${esc(s.color)}" title="${esc(s.name)}">${esc(s.name.trim()[0]||"L")}</button>`).join("");
+  $("#rail-servers").innerHTML=servers.map(s=>`<button class="rail-btn server ${cur&&s.code===cur.code?"active":""}" data-code="${s.code}" title="${esc(s.name)}" aria-label="${esc(s.name)}"><span class="rail-glyph" style="background:${esc(s.color)}">${esc(s.name.trim()[0]||"L")}</span><span class="rail-label">${esc(s.name)}<small>الكود: ${esc(s.code)}${cur&&s.code===cur.code?" • أنت هنا":""}</small></span></button>`).join("");
   $$("#rail-servers .server").forEach(b=>b.onclick=()=>openSavedServer(b.dataset.code));
 }
 function renderChannels(){
@@ -308,8 +309,9 @@ function selectChannel(id){
   $("#chan-topic").textContent=ch?.topic||(id.startsWith("dm:")?"رسالة خاصة داخل السيرفر":"");
   const locked=!id.startsWith("dm:")&&!canChat();
   $("#input").disabled=locked; $("#btn-send").disabled=locked;
-  $("#input").placeholder=locked?"أنت ضيف: القراءة فقط حتى يفعّل المالك كتابة الضيوف":`اكتب في ${chanName(id)}…`;
-  renderChannels(); renderMessages(true); $("#sidebar").classList.remove("open");
+  $("#input").placeholder=locked?"أنت ضيف: القراءة فقط":isMobile()?"اكتب رسالة…":`اكتب في ${chanName(id)}…`;
+  renderChannels(); renderMessages(true); $("#sidebar").classList.remove("open"); syncChatBadge();
+  if(isMobile()&&!(document.body.dataset.mview==="call"&&inVoice))setMobileView("chat");
 }
 function renderMessages(scroll=false){
   const box=$("#messages"); if(!cur||!curChan)return;
@@ -389,7 +391,8 @@ function renderMe(){
   const a=$("#me-avatar"); a.textContent=(me.name||"؟")[0]; a.style.background=me.color;
   $("#btn-mic").classList.toggle("off",!micOn); $("#btn-mic").textContent=micOn?"🎙️":"🔇";
   $("#btn-cam").classList.toggle("off",!camOn);
-  $("#vc-mic").classList.toggle("off",!micOn); $("#vc-mic").textContent=micOn?"🎙️":"🔇";
+  $("#vc-mic").classList.toggle("off",!micOn); $("#vc-mic").setAttribute("aria-pressed",String(!micOn));
+  const vcMicLabel=$("#vc-mic .vc-label"); if(vcMicLabel)vcMicLabel.textContent=micOn?"الميك":"مكتوم";
   $("#vc-cam").classList.toggle("off",!camOn);
   $("#vc-deafen").classList.toggle("off",settings.deafen);
 }
@@ -514,6 +517,7 @@ function leaveVoice(silent=false){
   sfuMode=false; voiceError="";
   localStream?.getTracks().forEach(t=>t.stop()); localStream=null;
   screenStream?.getTracks().forEach(t=>t.stop()); screenStream=null;
+  try{window.LegacyAndroid?.stopScreenShare?.()}catch{}
   inVoice=null; camOn=false; voiceEpoch=null;
   const m=members.get(me.id); if(m){m.voiceChan=null;m.camOn=false;m.sfuSession=null;m.tracks=[]}
   if(was&&!silent){send({t:"voice-state",from:me.id,chan:null,micOn,camOn:false,sfuSession:null,tracks:[],epoch:null});sndLeave()}
@@ -544,13 +548,18 @@ function playSafe(v){
   const p=v.play?.();
   if(p&&p.catch)p.catch(()=>{if(!v.muted){soundBlocked=true;renderVoiceStage()}});
 }
+let wasInVoice=null;
 function renderVoiceStage(){
   const stage=$("#voice-stage");
+  const callDot=$("#mnav-call-dot"); if(callDot)callDot.classList.toggle("hidden",!inVoice);
+  if(inVoice&&wasInVoice!==inVoice&&isMobile())setMobileView("call");
+  if(!inVoice&&wasInVoice&&isMobile()&&document.body.dataset.mview==="call")setMobileView("chat");
+  wasInVoice=inVoice;
   const inC=inVoice?memberList().filter(m=>m.voiceChan===inVoice):[];
   if(!inVoice){stage.classList.add("hidden");return}
   stage.classList.remove("hidden");
   $("#voice-label").textContent="🔊 "+chanName(inVoice);
-  const grid=$("#voice-grid");
+  const grid=$("#voice-grid"); grid.dataset.count=String(Math.min(inC.length||1,9));
   const existing=new Map([...grid.children].map(el=>[el.dataset.id,el]));
   grid.innerHTML="";
   const shown=inC.length?inC:[members.get(me.id)||{id:me.id,name:me.name,color:me.color,micOn,camOn}];
@@ -656,9 +665,20 @@ async function publishCameraTrack(){
   }
 }
 async function shareScreen(){
-  if(!inVoice)return toast("ادخل قناة صوتية أولاً");
-  if(!canSpeak())return toast("أنت ضيف: استماع فقط 🎧");
-  if(!navigator.mediaDevices.getDisplayMedia)return toast("مشاركة الشاشة غير مدعومة على هذا الجهاز/المتصفح");
+  if(!inVoice)return toast("لسه ما دخلت مكالمة — اختر قناة صوتية أولاً، بعدين شارك شاشتك");
+  if(!canSpeak())return toast("أنت ضيف: استماع فقط 🎧 — اطلب من المشرف ترقيتك لعضو عشان تشارك");
+  // Android app bridge: the native side owns MediaProjection capture + publishing.
+  // Contract: startScreenShare(contextJson) -> return false to fall back to the web path,
+  // anything else (or a resolved promise) means the app took over. See report for context shape.
+  const bridge=window.LegacyAndroid;
+  if(bridge&&typeof bridge.startScreenShare==="function"){
+    try{
+      const ctx={serverCode:cur?.code||null,channelId:inVoice,memberId:me.id,name:me.name,role:myRole(),workerUrl:RTC_WORKER,sfuToken:sfuToken||null};
+      const r=await bridge.startScreenShare(JSON.stringify(ctx));
+      if(r!==false){toast("جارٍ بدء مشاركة الشاشة من التطبيق 🖥️");return}
+    }catch{return toast("تعذّر بدء مشاركة الشاشة من التطبيق — حاول مرة ثانية أو حدّث التطبيق")}
+  }
+  if(!navigator.mediaDevices?.getDisplayMedia)return toast("مشاركة الشاشة غير مدعومة في هذا المتصفح — جرّب Chrome على كمبيوتر، أو تطبيق Legacy Talk");
   try{
     screenStream=await navigator.mediaDevices.getDisplayMedia({video:true});
     const track=screenStream.getVideoTracks()[0];
@@ -675,7 +695,7 @@ async function shareScreen(){
       announceVoice(); renderVoiceStage();
     };
     toast("تشارك شاشتك 🖥️");
-  }catch{screenStream=null;toast("أُلغيت مشاركة الشاشة")}
+  }catch{screenStream=null;toast("ما بدأت مشاركة الشاشة — يمكن ألغيت الإذن. اضغط زر الشاشة وحاول مرة ثانية")}
 }
 function toggleDeafen(){
   settings.deafen=!settings.deafen; saveSettings();
@@ -1096,7 +1116,7 @@ $("#btn-pinned").onclick=showPinned;
 $("#btn-notes").onclick=showNotes;
 $("#btn-focus").onclick=focusFlow;
 $("#btn-poll").onclick=pollFlow;
-$("#btn-menu").onclick=()=>$("#sidebar").classList.toggle("open");
+$("#btn-menu").onclick=()=>setMobileView("channels");
 $("#invite-chip").onclick=async()=>{
   const link=location.origin+location.pathname+"?join="+cur.code;
   try{await navigator.clipboard.writeText(link);toast("نُسخ رابط الدعوة 🔗")}catch{toast("الكود: "+cur.code)}
@@ -1119,10 +1139,63 @@ $("#w-create").onclick=()=>{ensureName();$("#welcome").classList.add("hidden");c
 $("#w-join").onclick=()=>{ensureName();$("#welcome").classList.add("hidden");joinFlow()};
 $("#w-demo").onclick=()=>{ensureName();startDemo()};
 
+/* ---------- Mobile shell: bottom nav, overflow, search, keyboard ---------- */
+const MOBILE_MQ=window.matchMedia("(max-width:900px),(max-height:500px) and (max-width:1100px)");
+function isMobile(){return MOBILE_MQ.matches}
+function setMobileView(view){
+  if(view==="call"&&!inVoice){view="channels";toast("لسه ما دخلت مكالمة — اختر قناة صوتية من القائمة وابدأ 📞")}
+  document.body.dataset.mview=view;
+  $$("#mobile-nav .mnav-btn").forEach(b=>{
+    const active=b.dataset.mview===view;
+    b.classList.toggle("active",active);
+    if(active)b.setAttribute("aria-current","page");else b.removeAttribute("aria-current");
+  });
+  closeOverflow();
+  if(view==="chat")requestAnimationFrame(()=>{const m=$("#messages");m.scrollTop=m.scrollHeight});
+}
+$$("#mobile-nav .mnav-btn").forEach(b=>b.onclick=()=>setMobileView(b.dataset.mview));
+function closeOverflow(){$("#overflow-menu")?.classList.add("hidden")}
+$("#btn-overflow").onclick=e=>{
+  e.stopPropagation();
+  const menu=$("#overflow-menu"),wasHidden=menu.classList.contains("hidden");
+  $("#ov-server-settings").style.display=$("#btn-server-settings").classList.contains("hidden")?"none":"";
+  menu.classList.toggle("hidden",!wasHidden);
+};
+document.addEventListener("click",e=>{if(!e.target.closest("#overflow-menu,#btn-overflow"))closeOverflow()});
+$$("#overflow-menu [data-overflow]").forEach(b=>b.onclick=()=>{closeOverflow();document.getElementById(b.dataset.overflow)?.click()});
+$("#btn-search-toggle").onclick=()=>{
+  const row=$("#search-row");row.classList.toggle("hidden");
+  if(!row.classList.contains("hidden"))$("#search-mobile").focus();
+  else{searchQ="";$("#search-mobile").value="";renderMessages()}
+};
+$("#search-mobile").addEventListener("input",e=>{searchQ=e.target.value.trim();renderMessages()});
+$("#search-close").onclick=()=>{$("#search-row").classList.add("hidden");searchQ="";$("#search-mobile").value="";renderMessages()};
+// Touch: tap a message to reveal its actions (hover does not exist on phones)
+$("#messages").addEventListener("click",e=>{
+  if(!isMobile()||e.target.closest("button,a,img"))return;
+  const msg=e.target.closest(".msg");if(!msg)return;
+  const was=msg.classList.contains("show-actions");
+  $$("#messages .msg.show-actions").forEach(m=>m.classList.remove("show-actions"));
+  if(!was)msg.classList.add("show-actions");
+});
+// Keep the composer above the on-screen keyboard (visualViewport), hide tab bar while typing
+if(window.visualViewport){
+  const vv=window.visualViewport;
+  const syncViewport=()=>{
+    document.documentElement.style.setProperty("--vvh",vv.height+"px");
+    const kb=Math.max(0,window.innerHeight-vv.height-vv.offsetTop);
+    document.documentElement.style.setProperty("--kb-h",kb+"px");
+    document.body.classList.toggle("kb-open",isMobile()&&kb>120);
+    if(document.body.classList.contains("kb-open")){const m=$("#messages");m.scrollTop=m.scrollHeight}
+  };
+  vv.addEventListener("resize",syncViewport);vv.addEventListener("scroll",syncViewport);syncViewport();
+}
+setMobileView(document.body.dataset.mview||"chat");
+
 /* ---------- Init ---------- */
 applySettings(); renderMe(); renderRail();
 const joinCode=new URLSearchParams(location.search).get("join");
 if(joinCode){showWelcome();$("#w-join").textContent="⤵ انضم للسيرفر "+joinCode.toUpperCase();$("#w-join").onclick=()=>{ensureName();$("#welcome").classList.add("hidden");joinFlow(joinCode.toUpperCase())}}
 else if(servers.length&&me.name){openSavedServer(servers[servers.length-1].code)}
 else showWelcome();
-window.__lt={get cur(){return cur},get members(){return members},get inVoice(){return inVoice},get sfuSubs(){return sfuSubs},get sfuPub(){return sfuPub},get remoteStreams(){return remoteStreams},get voiceError(){return voiceError},myRole,canMod,canAdmin,canChat,canSpeak,sendChat,joinVoice,leaveVoice,toggleCam,toggleMic,startDemo,createServerFlow,joinFlow,selectChannel,handle,send};
+window.__lt={get cur(){return cur},get members(){return members},get inVoice(){return inVoice},get sfuSubs(){return sfuSubs},get sfuPub(){return sfuPub},get remoteStreams(){return remoteStreams},get voiceError(){return voiceError},myRole,canMod,canAdmin,canChat,canSpeak,sendChat,joinVoice,leaveVoice,toggleCam,toggleMic,startDemo,createServerFlow,joinFlow,selectChannel,handle,send,setMobileView,shareScreen,isMobile};

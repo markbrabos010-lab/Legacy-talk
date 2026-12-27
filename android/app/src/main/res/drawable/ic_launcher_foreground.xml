@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Metaphor first: a filled speech bubble with three voice bars.
+     One filled style, bold shapes only, so it still reads at 24px:
+     no outline detail, no text, bars are >=5dp wide on the 108 grid. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- bubble body + tail -->
+    <path android:fillColor="#3ec6a7"
+        android:pathData="M42,32h24a12,12 0,0 1,12 12v10a12,12 0,0 1,-12 12h-14l-12,10v-10a12,12 0,0 1,-10 -12v-10a12,12 0,0 1,12 -12z" />
+    <!-- voice bars (navy cut-outs on the teal bubble) -->
+    <path android:fillColor="#0e1420"
+        android:pathData="M42.5,43h5v12h-5z" />
+    <path android:fillColor="#0e1420"
+        android:pathData="M51.5,39h5v20h-5z" />
+    <path android:fillColor="#0e1420"
+        android:pathData="M60.5,45h5v8h-5z" />
+</vector>

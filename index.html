@@ -2,46 +2,52 @@
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <title>Legacy Talk — مجتمعك، صوتك</title>
 <meta name="description" content="Legacy Talk: سيرفرات وقنوات وشات ومكالمات صوت وفيديو من المتصفح.">
-<link rel="stylesheet" href="styles.css?v=2">
+<meta name="theme-color" content="#0e1420">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect width='48' height='48' rx='12' fill='%23123c34'/%3E%3Cpath d='M10 10h28a4 4 0 0 1 4 4v16a4 4 0 0 1-4 4H22l-9 8v-8h-3a4 4 0 0 1-4-4V14a4 4 0 0 1 4-4z' fill='%233ec6a7'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css?v=3">
 </head>
-<body data-theme="dark">
+<body data-theme="dark" data-mview="chat">
 <div id="app">
-  <!-- Server rail -->
+  <!-- Server rail (desktop) / servers screen (mobile) -->
   <nav id="rail" aria-label="السيرفرات">
+    <h2 class="rail-title only-mobile-flex">سيرفراتي</h2>
     <button id="rail-home" class="rail-btn logo" title="Legacy Talk" aria-label="الرئيسية">
       <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M10 8h28a4 4 0 0 1 4 4v18a4 4 0 0 1-4 4H22l-9 8v-8h-3a4 4 0 0 1-4-4V12a4 4 0 0 1 4-4z" fill="currentColor"/><circle cx="17" cy="21" r="3" fill="#0e1420"/><circle cx="24" cy="21" r="3" fill="#0e1420"/><circle cx="31" cy="21" r="3" fill="#0e1420"/></svg>
+      <span class="rail-label">Legacy Talk — الرئيسية</span>
     </button>
     <div class="rail-sep"></div>
     <div id="rail-servers"></div>
-    <button id="rail-add" class="rail-btn add" title="إنشاء سيرفر" aria-label="إنشاء سيرفر">＋</button>
-    <button id="rail-join" class="rail-btn add" title="انضمام بكود" aria-label="انضمام بكود">⤵</button>
+    <button id="rail-add" class="rail-btn add" title="إنشاء سيرفر" aria-label="إنشاء سيرفر"><span class="rail-glyph">＋</span><span class="rail-label">إنشاء سيرفر جديد</span></button>
+    <button id="rail-join" class="rail-btn add" title="انضمام بكود" aria-label="انضمام بكود"><span class="rail-glyph">⤵</span><span class="rail-label">انضمام بكود دعوة</span></button>
   </nav>
 
-  <!-- Sidebar -->
+  <!-- Sidebar (desktop) / channels & members screens (mobile) -->
   <aside id="sidebar">
     <header id="server-head">
-      <div>
+      <div class="server-head-meta">
         <h1 id="server-name">Legacy Talk</h1>
         <button id="invite-chip" title="انسخ كود الدعوة">الكود: <b id="invite-code">—</b> ⧉</button>
       </div>
       <span id="conn-dot" class="dot off" title="حالة الاتصال"></span>
     </header>
     <div id="conn-banner" class="hidden"></div>
-    <section class="side-sec">
-      <div class="side-title"><span>قنوات نصية</span><button id="add-text-ch" class="mini" title="قناة نصية جديدة" aria-label="قناة نصية جديدة">＋</button></div>
-      <div id="text-channels"></div>
-    </section>
-    <section class="side-sec">
-      <div class="side-title"><span>قنوات صوتية</span><button id="add-voice-ch" class="mini" title="قناة صوتية جديدة" aria-label="قناة صوتية جديدة">＋</button></div>
-      <div id="voice-channels"></div>
-    </section>
-    <section class="side-sec grow">
-      <div class="side-title"><span>الأعضاء</span><span id="member-count" class="muted"></span></div>
-      <div id="members"></div>
-    </section>
+    <div id="side-scroll">
+      <section class="side-sec sec-channels">
+        <div class="side-title"><span>قنوات نصية</span><button id="add-text-ch" class="mini" title="قناة نصية جديدة" aria-label="قناة نصية جديدة">＋</button></div>
+        <div id="text-channels"></div>
+      </section>
+      <section class="side-sec sec-channels">
+        <div class="side-title"><span>قنوات صوتية</span><button id="add-voice-ch" class="mini" title="قناة صوتية جديدة" aria-label="قناة صوتية جديدة">＋</button></div>
+        <div id="voice-channels"></div>
+      </section>
+      <section class="side-sec grow sec-members">
+        <div class="side-title"><span>الأعضاء</span><span id="member-count" class="muted"></span></div>
+        <div id="members"></div>
+      </section>
+    </div>
     <footer id="user-panel">
       <button id="me-chip" title="ملفي">
         <span id="me-avatar" class="avatar">ع</span>
@@ -53,30 +59,45 @@
     </footer>
   </aside>
 
-  <!-- Main -->
+  <!-- Main: chat / call -->
   <main id="main">
     <header id="chan-head">
-      <button id="btn-menu" class="icon-btn only-mobile" aria-label="القائمة">☰</button>
+      <button id="btn-menu" class="icon-btn only-mobile" aria-label="القنوات"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
       <div class="chan-title"><span id="chan-icon">#</span><b id="chan-name">عام</b><small id="chan-topic"></small></div>
       <div class="head-actions">
         <input id="search" type="search" placeholder="ابحث في الرسائل…" aria-label="بحث في الرسائل">
+        <button id="btn-search-toggle" class="icon-btn only-mobile" title="بحث" aria-label="بحث في الرسائل"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg></button>
         <button id="btn-server-settings" class="icon-btn hidden" title="إعدادات السيرفر والرتب" aria-label="إعدادات السيرفر والرتب">🛡️</button>
-        <button id="btn-pinned" class="icon-btn" title="المثبتة" aria-label="الرسائل المثبتة">📌</button>
-        <button id="btn-notes" class="icon-btn" title="سبورة الملاحظات" aria-label="سبورة الملاحظات">🗒️</button>
-        <button id="btn-focus" class="icon-btn" title="غرفة التركيز" aria-label="غرفة التركيز">⏱️</button>
+        <button id="btn-pinned" class="icon-btn head-extra" title="المثبتة" aria-label="الرسائل المثبتة">📌</button>
+        <button id="btn-notes" class="icon-btn head-extra" title="سبورة الملاحظات" aria-label="سبورة الملاحظات">🗒️</button>
+        <button id="btn-focus" class="icon-btn head-extra" title="غرفة التركيز" aria-label="غرفة التركيز">⏱️</button>
+        <button id="btn-overflow" class="icon-btn only-mobile" title="المزيد" aria-label="خيارات إضافية" aria-haspopup="menu"><svg viewBox="0 0 24 24" fill="currentColor" stroke="none" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg></button>
+      </div>
+      <div id="overflow-menu" class="hidden" role="menu" aria-label="خيارات إضافية">
+        <button role="menuitem" data-overflow="btn-server-settings" id="ov-server-settings">🛡️ إعدادات السيرفر والرتب</button>
+        <button role="menuitem" data-overflow="btn-pinned">📌 الرسائل المثبتة</button>
+        <button role="menuitem" data-overflow="btn-notes">🗒️ سبورة الملاحظات</button>
+        <button role="menuitem" data-overflow="btn-focus">⏱️ غرفة التركيز</button>
+        <button role="menuitem" data-overflow="btn-settings">⚙️ إعداداتي</button>
       </div>
     </header>
+    <div id="search-row" class="hidden">
+      <input id="search-mobile" type="search" placeholder="ابحث في الرسائل…" aria-label="بحث في الرسائل">
+      <button id="search-close" class="icon-btn" aria-label="إغلاق البحث">✕</button>
+    </div>
 
     <section id="voice-stage" class="hidden" aria-label="المكالمة">
       <div id="voice-grid"></div>
       <div id="voice-bar">
         <span id="voice-label">قناة صوتية</span>
         <span id="voice-quality" class="muted"></span>
-        <button id="vc-mic" class="vc-btn" title="كتم (M)">🎙️</button>
-        <button id="vc-deafen" class="vc-btn" title="إصمات (D)">🎧</button>
-        <button id="vc-cam" class="vc-btn" title="كاميرا (V)">📷</button>
-        <button id="vc-screen" class="vc-btn" title="مشاركة شاشة">🖥️</button>
-        <button id="vc-leave" class="vc-btn danger" title="مغادرة المكالمة">📞✕</button>
+        <div id="voice-controls">
+          <button id="vc-mic" class="vc-btn" title="كتم (M)" aria-label="كتم الميكروفون"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/></svg><span class="vc-label">الميك</span></button>
+          <button id="vc-deafen" class="vc-btn" title="إصمات (D)" aria-label="إصمات"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 15v-3a8 8 0 0 1 16 0v3"/><rect x="3" y="14" width="4.5" height="7" rx="2"/><rect x="16.5" y="14" width="4.5" height="7" rx="2"/></svg><span class="vc-label">إصمات</span></button>
+          <button id="vc-cam" class="vc-btn" title="كاميرا (V)" aria-label="الكاميرا"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="7" width="12" height="10" rx="2.5"/><path d="m15 10.5 6-3.5v10l-6-3.5"/></svg><span class="vc-label">كاميرا</span></button>
+          <button id="vc-screen" class="vc-btn" title="مشاركة شاشة" aria-label="مشاركة الشاشة"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4.5" width="18" height="12" rx="2.5"/><path d="M12 16.5V20M8.5 20h7"/></svg><span class="vc-label">شاشة</span></button>
+          <button id="vc-leave" class="vc-btn danger" title="مغادرة المكالمة" aria-label="مغادرة المكالمة"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h4l1.5 4.5L8 10a12 12 0 0 0 6 6l1.5-2.5L20 15v4a2 2 0 0 1-2.2 2A17 17 0 0 1 3 6.2 2 2 0 0 1 5 4z"/></svg><span class="vc-label">مغادرة</span></button>
+        </div>
       </div>
     </section>
 
@@ -87,11 +108,20 @@
       <button type="button" id="btn-emoji" class="icon-btn big" title="إيموجي" aria-label="إيموجي">😀</button>
       <label id="btn-image" class="icon-btn big" title="صورة" aria-label="إرفاق صورة">🖼️<input id="image-input" type="file" accept="image/*" hidden></label>
       <button type="button" id="btn-poll" class="icon-btn big" title="استطلاع" aria-label="إنشاء استطلاع">📊</button>
-      <textarea id="input" rows="1" placeholder="اكتب رسالة… (Enter للإرسال)" aria-label="اكتب رسالة"></textarea>
+      <textarea id="input" rows="1" placeholder="اكتب رسالة… (Enter للإرسال)" aria-label="اكتب رسالة" enterkeyhint="send"></textarea>
       <button id="btn-send" type="submit" aria-label="إرسال">➤</button>
       <div id="emoji-pop" class="hidden"></div>
     </form>
   </main>
+
+  <!-- Mobile bottom navigation -->
+  <nav id="mobile-nav" aria-label="التنقل الرئيسي">
+    <button class="mnav-btn" data-mview="servers" aria-label="السيرفرات"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11.5 12 4l8 7.5"/><path d="M6 10v9h12v-9"/><path d="M10 19v-5h4v5"/></svg><span class="mnav-label">سيرفرات</span></button>
+    <button class="mnav-btn" data-mview="channels" aria-label="القنوات"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 4 7 20M17 4l-2 16M4.5 9h16M3.5 15h16"/></svg><span class="mnav-label">قنوات</span></button>
+    <button class="mnav-btn" data-mview="chat" aria-label="الشات"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-8 8H4l2.3-2.9A8 8 0 1 1 21 12z"/><path d="M8.5 11h7M8.5 14h4"/></svg><span class="mnav-label">شات</span><span class="mnav-badge hidden" id="mnav-chat-badge"></span></button>
+    <button class="mnav-btn" data-mview="call" aria-label="المكالمة"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4h4l1.5 4.5L8 10a12 12 0 0 0 6 6l1.5-2.5L20 15v4a2 2 0 0 1-2.2 2A17 17 0 0 1 3 6.2 2 2 0 0 1 5 4z"/></svg><span class="mnav-label">مكالمة</span><span class="mnav-dot hidden" id="mnav-call-dot"></span></button>
+    <button class="mnav-btn" data-mview="members" aria-label="الأعضاء"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8.5" r="3.5"/><path d="M3 20c.8-3.4 3-5 6-5s5.2 1.6 6 5"/><path d="M16 5.6a3.5 3.5 0 0 1 0 5.8M18.5 15.4c1.3.8 2.2 2.3 2.6 4.6"/></svg><span class="mnav-label">أعضاء</span></button>
+  </nav>
 </div>
 
 <!-- Welcome / home -->
@@ -100,7 +130,7 @@
     <div class="welcome-logo">💬</div>
     <h2>Legacy Talk</h2>
     <p class="muted">سيرفرات وقنوات وشات ومكالمات صوت وفيديو — من متصفحك، بدون تثبيت.</p>
-    <label>اسمك<input id="w-name" maxlength="24" placeholder="مثال: علي"></label>
+    <label>اسمك<input id="w-name" maxlength="24" placeholder="مثال: علي" autocomplete="nickname"></label>
     <div class="color-row" id="w-colors" aria-label="لون الأفاتار"></div>
     <div class="welcome-actions">
       <button id="w-create" class="primary">＋ أنشئ سيرفري</button>
@@ -117,6 +147,6 @@
 <div id="toasts" aria-live="polite"></div>
 
 <script src="peerjs.min.js"></script>
-<script src="app.js?v=2"></script>
+<script src="app.js?v=3"></script>
 </body>
 </html>

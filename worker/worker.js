@@ -39,7 +39,9 @@ async function issueToken(env, payload) {
 }
 async function verifyToken(env, request) {
   const auth = request.headers.get("Authorization") || "";
-  const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+  return verifyTokenValue(env, auth.startsWith("Bearer ") ? auth.slice(7) : "");
+}
+async function verifyTokenValue(env, token) {
   const [body, sig] = token.split(".");
   if (!body || !sig) return null;
   try {
@@ -55,7 +57,7 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (request.method === "OPTIONS") return new Response(null, { headers: CORS });
-    if (url.pathname === "/health") return json({ ok: true, service: "legacy-talk-rtc", version: 2, sfu: !!env.SFU_APP_ID, turn: !!env.TURN_KEY_ID });
+    if (url.pathname === "/health") return json({ ok: true, service: "legacy-talk-rtc", version: 3, sfu: !!env.SFU_APP_ID, turn: !!env.TURN_KEY_ID });
 
     const roomMatch = url.pathname.match(/^\/room\/([A-Za-z0-9-]{4,16})$/);
     if (roomMatch) {
@@ -128,8 +130,8 @@ export class Room {
     for (const [ws, m] of this.sessions) if (m.id === memberId) { try { ws.send(JSON.stringify(obj)); } catch {} }
   }
   deny(ws, text) { try { ws.send(JSON.stringify({ t: "toast", text })); } catch {} }
-  canChat(m) { return rank(m.role) >= 2 || this.server.guestChat; }
-  canSpeak(m) { return rank(m.role) >= 2 || this.server.guestSpeak; }
+  canChat(m) { return !m.companionOf && (rank(m.role) >= 2 || this.server.guestChat); }
+  canSpeak(m) { return !!m.companionOf || rank(m.role) >= 2 || this.server.guestSpeak; }
   async fetch(request) {
     this.code = new URL(request.url).pathname.split("/").pop().toUpperCase();
     const pair = new WebSocketPair();
@@ -163,16 +165,28 @@ export class Room {
         this.server.color = data.server.color || this.server.color;
         await this.save();
       }
-      const role = data.me.id === this.server.ownerId ? "owner" : normRole(this.server.roles[data.me.id] || this.server.defaultRole);
-      const member = { id: data.me.id, name: String(data.me.name || "ضيف").slice(0, 24), color: data.me.color, status: data.me.status, presence: data.me.presence, role, voiceChan: null, micOn: false, camOn: false, sfuSession: null, tracks: [], epoch: null };
+      // Android screen-share companion: authenticated by the speaking member's
+      // short-lived room token (same device). It may publish ONLY a screen
+      // track in voice; chat/admin actions are rejected below.
+      let companionOf = null;
+      if (data.companionToken || data.companionOf) {
+        const auth = await verifyTokenValue(this.env, String(data.companionToken || ""));
+        if (!auth || auth.room !== this.code || !auth.speak || auth.member !== data.companionOf || data.me.id !== data.companionOf + "-screen") {
+          ws.send(JSON.stringify({ t: "error", text: "bad-companion" })); return;
+        }
+        companionOf = data.companionOf;
+      }
+      const role = companionOf ? "member" : data.me.id === this.server.ownerId ? "owner" : normRole(this.server.roles[data.me.id] || this.server.defaultRole);
+      const member = { id: data.me.id, name: String(data.me.name || "ضيف").slice(0, 24), color: data.me.color, status: data.me.status, presence: data.me.presence, role, companionOf, voiceChan: null, micOn: false, camOn: false, sfuSession: null, tracks: [], epoch: null };
       this.sessions.set(ws, member);
       const token = await issueToken(this.env, { room: this.code, member: member.id, role, speak: this.canSpeak(member) });
       ws.send(JSON.stringify({ t: "welcome", server: this.server, members: this.members(), token, role }));
       this.broadcast({ t: "presence", members: this.members() }, ws);
-      this.broadcast({ t: "chat", m: { id: "sys" + Date.now(), chan: "c1", sys: true, text: `انضم ${member.name} إلى السيرفر 👋`, ts: Date.now() } }, ws);
+      if (!companionOf) this.broadcast({ t: "chat", m: { id: "sys" + Date.now(), chan: "c1", sys: true, text: `انضم ${member.name} إلى السيرفر 👋`, ts: Date.now() } }, ws);
       return;
     }
     if (!me) return;
+    if (me.companionOf && data.t !== "voice-state") return this.deny(ws, "مرافق الشاشة لا يرسل إلا حالة المكالمة");
     const srv = this.server;
     const myRank = rank(me.role);
     switch (data.t) {
@@ -207,10 +221,10 @@ export class Room {
         if (data.chan && !srv.channels.some((c) => c.id === data.chan && c.type === "voice")) return this.deny(ws, "القناة الصوتية غير موجودة");
         const speak = this.canSpeak(me);
         me.voiceChan = data.chan || null;
-        me.micOn = speak && !!data.micOn;
+        me.micOn = !me.companionOf && speak && !!data.micOn;
         me.camOn = speak && !!data.camOn;
         me.sfuSession = speak ? data.sfuSession || null : null;
-        me.tracks = speak && Array.isArray(data.tracks) ? data.tracks.filter((t) => ["mic", "camera", "screen"].includes(t)) : [];
+        me.tracks = speak && Array.isArray(data.tracks) ? data.tracks.filter((t) => (me.companionOf ? t === "screen" : ["mic", "camera", "screen"].includes(t))) : [];
         me.epoch = data.epoch || null;
         this.broadcast({ t: "voice-state", from: me.id, chan: me.voiceChan, micOn: me.micOn, camOn: me.camOn, sfuSession: me.sfuSession, tracks: me.tracks, epoch: me.epoch }, ws);
         this.broadcast({ t: "presence", members: this.members() }, ws);
