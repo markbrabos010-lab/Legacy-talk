@@ -183,3 +183,15 @@ body[data-theme="light"] .tile{background:radial-gradient(120% 120% at 50% 0%,#f
 .chan.active{box-shadow:inset 3px 0 0 var(--accent)}
 html[dir="rtl"] .chan.active{box-shadow:inset -3px 0 0 var(--accent)}
 #composer:focus-within{border-color:var(--accent);box-shadow:0 0 0 3px rgba(62,198,167,.18)}
+
+/* v2: roles, channel manage, voice alert */
+.role-tag.role-owner{background:#f5c542;color:#3a2a00}
+.role-tag.role-admin{background:#b78cff;color:#241040}
+.role-tag.role-chanmod{background:#4dd0e1;color:#06303a}
+.role-tag.role-member{background:var(--panel2,#2a3242);color:var(--muted,#9aa7bd)}
+.role-tag.role-guest{background:transparent;border:1px dashed var(--muted,#9aa7bd);color:var(--muted,#9aa7bd)}
+.chan{position:relative}
+.chan-manage{margin-inline-start:auto;padding:2px 7px;border-radius:8px;opacity:.55;font-size:13px}
+.chan-manage:hover{opacity:1;background:rgba(255,255,255,.12)}
+#voice-alert{display:flex;gap:10px;align-items:center;justify-content:center;padding:10px 14px;margin:8px 12px 0;border-radius:14px;background:rgba(245,197,66,.14);border:1px solid rgba(245,197,66,.45);font-size:15px;text-align:center;flex-wrap:wrap}
+button.small{padding:6px 14px;font-size:14px}

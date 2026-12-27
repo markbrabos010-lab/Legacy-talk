@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Legacy Talk — مجتمعك، صوتك</title>
 <meta name="description" content="Legacy Talk: سيرفرات وقنوات وشات ومكالمات صوت وفيديو من المتصفح.">
-<link rel="stylesheet" href="styles.css">
+<link rel="stylesheet" href="styles.css?v=2">
 </head>
 <body data-theme="dark">
 <div id="app">
@@ -60,6 +60,7 @@
       <div class="chan-title"><span id="chan-icon">#</span><b id="chan-name">عام</b><small id="chan-topic"></small></div>
       <div class="head-actions">
         <input id="search" type="search" placeholder="ابحث في الرسائل…" aria-label="بحث في الرسائل">
+        <button id="btn-server-settings" class="icon-btn hidden" title="إعدادات السيرفر والرتب" aria-label="إعدادات السيرفر والرتب">🛡️</button>
         <button id="btn-pinned" class="icon-btn" title="المثبتة" aria-label="الرسائل المثبتة">📌</button>
         <button id="btn-notes" class="icon-btn" title="سبورة الملاحظات" aria-label="سبورة الملاحظات">🗒️</button>
         <button id="btn-focus" class="icon-btn" title="غرفة التركيز" aria-label="غرفة التركيز">⏱️</button>
@@ -116,6 +117,6 @@
 <div id="toasts" aria-live="polite"></div>
 
 <script src="peerjs.min.js"></script>
-<script src="app.js"></script>
+<script src="app.js?v=2"></script>
 </body>
 </html>

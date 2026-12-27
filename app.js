@@ -1,6 +1,6 @@
 "use strict";
-/* Legacy Talk — peer-to-peer community app. Host relays chat/presence via PeerJS DataChannels;
-   voice/video is a WebRTC mesh between participants. No server of our own. */
+/* Legacy Talk — community app on Cloudflare: Durable Object rooms (chat/presence/roles,
+   server-enforced) + Realtime SFU/TURN for voice/video. PeerJS mesh is only a fallback. */
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
 const uid=()=>Math.random().toString(36).slice(2,10)+Date.now().toString(36).slice(-4);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -20,7 +20,9 @@ let members=new Map();                             // id -> {id,name,color,statu
 let typingUsers=new Map();
 let replyTo=null, searchQ="";
 let localStream=null, screenStream=null, micOn=true, camOn=false, inVoice=null;
-let mediaCalls=new Map(); let sfuMode=false, sfuPub=null, sfuSubs=new Map(); // memberId -> {pc,sessionId}                          // memberId -> MediaConnection
+let mediaCalls=new Map(); let sfuMode=false, sfuPub=null, sfuSubs=new Map(); // memberId -> sub {pc,sessionId,epoch,pubSession,tracks:Set,stream,retry}
+let sfuToken=null, voiceEpoch=null, subAttempts=new Map(), voiceJoining=false, voiceError="", remoteStreams=new Map(); // memberId -> MediaStream (persistent across re-renders)
+let wsWanted=false, wsRetryMs=1000, wsRetryTimer=null, kicked=false;
 let analysers=new Map();                           // key -> {analyser,data}
 let audioCtx=null, focusTimer=null, focusEnds=0;
 const isDemo=()=>cur&&cur.demo;
@@ -36,9 +38,15 @@ function fmtTime(ts){const d=new Date(ts);return d.toLocaleTimeString("ar",{hour
 function fmtDay(ts){return new Date(ts).toLocaleDateString("ar",{weekday:"long",day:"numeric",month:"long"})}
 function linkify(t){return esc(t).replace(/(https?:\/\/[^\s<]+)/g,'<a href="$1" target="_blank" rel="noopener">$1</a>')}
 function avatarHTML(m,extra=""){return `<span class="avatar" style="background:${esc(m.color||COLORS[0])}">${esc((m.name||"؟").trim()[0]||"؟")}${extra}</span>`}
-function roleName(r){return r==="owner"?"مالك":r==="mod"?"مشرف":"عضو"}
-function myRole(){return members.get(me.id)?.role||(isHost?"owner":"member")}
-function canMod(){return ["owner","mod"].includes(myRole())}
+const ROLES={owner:{name:"مالك",rank:5},admin:{name:"مشرف عام",rank:4},chanmod:{name:"مشرف قناة",rank:3},member:{name:"عضو",rank:2},guest:{name:"ضيف",rank:1}};
+const normRole=r=>r==="mod"?"admin":(ROLES[r]?r:"member");
+function roleName(r){return ROLES[normRole(r)].name}
+function myRole(){return normRole(members.get(me.id)?.role||(cur?.ownerId===me.id?"owner":"member"))}
+function myRank(){return ROLES[myRole()].rank}
+function canMod(){return myRank()>=3}              // channels / mute / kick / pin
+function canAdmin(){return myRank()>=4}            // roles / server settings
+function canChat(){return myRank()>=2||!!cur?.guestChat}
+function canSpeak(){return myRank()>=2||!!cur?.guestSpeak}
 
 /* ---------- Server model ---------- */
 function newServer(name,demo=false){
@@ -46,7 +54,7 @@ function newServer(name,demo=false){
   return {code,name:name||"سيرفر Legacy",color:COLORS[Math.floor(Math.random()*COLORS.length)],ownerId:me.id,demo,
     channels:[{id:"c1",name:"عام",type:"text",topic:"أهلاً بالجميع 👋"},{id:"c2",name:"ألعاب",type:"text",topic:"أخبار اللعب والسيرفرات 🎮"},{id:"c3",name:"إعلانات",type:"text",topic:"آخر المستجدات"},
       {id:"v1",name:"صوتي عام",type:"voice"},{id:"v2",name:"لعب جماعي",type:"voice"},{id:"v3",name:"تركيز ودراسة",type:"voice"}],
-    messages:{c1:[],c2:[],c3:[]},notes:[],roles:{[me.id]:"owner"},muted:{},created:Date.now()};
+    messages:{c1:[],c2:[],c3:[]},notes:[],roles:{[me.id]:"owner"},muted:{},guestChat:false,guestSpeak:false,defaultRole:"member",created:Date.now()};
 }
 function sysMsg(chan,text){pushMessage({id:uid(),chan,sys:true,text,ts:Date.now()},false)}
 function pushMessage(m,broadcast=true){
@@ -56,7 +64,7 @@ function pushMessage(m,broadcast=true){
   saveServers(); if(m.chan===curChan)renderMessages(true);
   if(broadcast)send({t:"chat",m});
 }
-function snapshot(){return {code:cur.code,name:cur.name,color:cur.color,ownerId:cur.ownerId,channels:cur.channels,messages:cur.messages,notes:cur.notes,roles:cur.roles,muted:cur.muted}}
+function snapshot(){return {code:cur.code,name:cur.name,color:cur.color,ownerId:cur.ownerId,channels:cur.channels,messages:cur.messages,notes:cur.notes,roles:cur.roles,muted:cur.muted,guestChat:!!cur.guestChat,guestSpeak:!!cur.guestSpeak,defaultRole:cur.defaultRole||"member"}}
 function memberList(){return [...members.values()]}
 
 /* ---------- Networking (host relay) ---------- */
@@ -94,23 +102,42 @@ function startPeer(id){
   });
   return peer;
 }
-function destroyPeer(){leaveVoice(true);if(roomWS){try{roomWS.close()}catch{}roomWS=null}usingWorker=false;if(peer){try{peer.destroy()}catch{}peer=null}guestConns.clear();hostConn=null}
+function destroyPeer(){leaveVoice(true);wsWanted=false;clearTimeout(wsRetryTimer);if(roomWS){try{roomWS.close()}catch{}roomWS=null}usingWorker=false;sfuToken=null;if(peer){try{peer.destroy()}catch{}peer=null}guestConns.clear();hostConn=null}
 function connectRoom(code,asOwner){
+  wsWanted=true; kicked=false;
   return new Promise(resolve=>{
     let done=false; const finish=v=>{if(!done){done=true;resolve(v)}};
-    try{
-      const ws=new WebSocket(RTC_WORKER.replace("https://","wss://")+"/room/"+code);
-      const timer=setTimeout(()=>{try{ws.close()}catch{}finish(false)},5000);
+    const attempt=()=>{
+      if(!wsWanted||kicked){finish(false);return}
+      let ws;
+      try{ws=new WebSocket(RTC_WORKER.replace("https://","wss://")+"/room/"+code)}catch{finish(false);return}
+      const timer=setTimeout(()=>{try{ws.close()}catch{}},8000);
       ws.onopen=()=>{ws.send(JSON.stringify({t:"hello",me:{...me},server:asOwner?snapshot():undefined}))};
       ws.onmessage=ev=>{
         let data; try{data=JSON.parse(ev.data)}catch{return}
-        if(data.t==="error"&&data.text==="no-server"){clearTimeout(timer);setConn("off","ما لقينا سيرفر بهذا الكود. تأكد من الكود أو أنشئ سيرفرك.");finish(true);return}
-        if(data.t==="welcome"){clearTimeout(timer);roomWS=ws;usingWorker=true;handle(data,cur?.ownerId);finish(true);return}
+        if(data.t==="error"&&data.text==="no-server"){clearTimeout(timer);wsWanted=false;setConn("off","ما لقينا سيرفر بهذا الكود. تأكد من الكود أو أنشئ سيرفرك.");finish(true);return}
+        if(data.t==="welcome"){
+          clearTimeout(timer); roomWS=ws; usingWorker=true; wsRetryMs=1000;
+          handle(data,cur?.ownerId); finish(true);
+          // After a reconnect, re-announce voice so others re-subscribe to the (possibly new) session.
+          if(inVoice)announceVoice();
+          return;
+        }
         handle(data,null);
       };
-      ws.onerror=()=>{clearTimeout(timer);finish(false)};
-      ws.onclose=()=>{if(roomWS===ws){roomWS=null;setConn("off","انقطع الاتصال بالخادم. أعد فتح السيرفر للاتصال مجدداً.")}};
-    }catch{finish(false)}
+      ws.onerror=()=>{try{ws.close()}catch{}};
+      ws.onclose=()=>{
+        clearTimeout(timer);
+        if(roomWS===ws)roomWS=null;
+        if(kicked||!wsWanted){finish(false);return}
+        if(!done){finish(false);return} // first attempt failed -> caller falls back to PeerJS
+        setConn("wait","انقطع الاتصال بالخادم — إعادة اتصال تلقائية…");
+        clearTimeout(wsRetryTimer);
+        wsRetryTimer=setTimeout(attempt,wsRetryMs);
+        wsRetryMs=Math.min(15000,wsRetryMs*2);
+      };
+    };
+    attempt();
   });
 }
 async function hostServer(){
@@ -160,7 +187,8 @@ function handle(data,fromId,conn){
       send({t:"presence",members:memberList()}); renderMembers(); renderVoiceChannels();
       break}
     case "welcome":{
-      const keep=cur; Object.assign(cur,data.server); cur.demo=false;
+      Object.assign(cur,data.server); cur.demo=false;
+      if(data.token)sfuToken=data.token;
       if(!servers.some(s=>s.code===cur.code))servers.push(cur);
       members=new Map(data.members.map(m=>[m.id,m]));
       if(!members.has(me.id))members.set(me.id,{...me,role:cur.roles[me.id]||"member",voiceChan:null});
@@ -168,10 +196,10 @@ function handle(data,fromId,conn){
       break}
     case "relay-to":{ if(isHost)sendTo(data.to,data.inner); break }
     case "presence":{
-      const oldVoice=new Map([...members.values()].map(m=>[m.id,m.voiceChan]));
-      members=new Map(data.members.map(m=>[m.id,m]));
+      members=new Map(data.members.map(m=>[m.id,{...m,role:normRole(m.role)}]));
       if(!members.has(me.id))members.set(me.id,{...me,role:myRole(),voiceChan:inVoice,peerId:peer?.id});
-      renderMembers(); renderVoiceChannels(); renderVoiceStage();
+      renderMembers(); renderVoiceChannels(); renderVoiceStage(); renderChannels();
+      syncVoiceSubscriptions();
       break}
     case "chat":{
       const m=data.m;
@@ -191,20 +219,27 @@ function handle(data,fromId,conn){
     case "note":{ if(!cur.notes.some(n=>n.id===data.note.id)){cur.notes.unshift(data.note);saveServers();if(!$("#modal").classList.contains("hidden"))showNotes()} break }
     case "note-del":{ cur.notes=cur.notes.filter(n=>n.id!==data.id);saveServers();if(!$("#modal").classList.contains("hidden"))showNotes(); break }
     case "focus":{ startFocus(data.minutes,data.by,false); break }
-    case "channel-add":{ if(!cur.channels.some(c=>c.id===data.chan.id)){cur.channels.push(data.chan);cur.messages[data.chan.id]=cur.messages[data.chan.id]||[];saveServers();renderChannels()} break }
-    case "role":{ cur.roles[data.id]=data.role;const m=members.get(data.id);if(m)m.role=data.role;saveServers();renderMembers();break }
+    case "channel-add":{ if(!cur.channels.some(c=>c.id===data.chan.id)){cur.channels.push(data.chan);cur.messages[data.chan.id]=cur.messages[data.chan.id]||[];saveServers();renderChannels();toast("أُنشئت قناة "+data.chan.name)} break }
+    case "channel-del":{ cur.channels=cur.channels.filter(c=>c.id!==data.id); delete cur.messages[data.id];
+      if(curChan===data.id)curChan=cur.channels.find(c=>c.type==="text")?.id||"c1";
+      if(inVoice===data.id)leaveVoice(true);
+      saveServers(); renderChannels(); selectChannel(curChan); break }
+    case "channel-rename":{ const c=cur.channels.find(x=>x.id===data.id); if(c){c.name=data.name;saveServers();renderChannels()} break }
+    case "server-settings":{ cur.guestChat=data.guestChat; cur.guestSpeak=data.guestSpeak; cur.defaultRole=data.defaultRole; saveServers(); renderAll(); toast("حُدّثت إعدادات السيرفر"); break }
+    case "role":{ cur.roles[data.id]=normRole(data.role);const m=members.get(data.id);if(m)m.role=normRole(data.role);saveServers();renderMembers();renderChannels();if(curChan)selectChannel(curChan);if(data.id===me.id)toast("رتبتك الآن: "+roleName(data.role));break }
     case "mute":{ cur.muted=cur.muted||{};cur.muted[data.id]=data.muted;saveServers();toast(data.id===me.id?(data.muted?"تم كتمك من المشرفين":"تم فك كتمك"):"");break }
-    case "kick":{ if(data.id===me.id){toast("تم طردك من السيرفر");setConn("off","تم طردك من هذا السيرفر.");destroyPeer()} break }
+    case "kick":{ if(data.id===me.id){kicked=true;toast("تم طردك من السيرفر");setConn("off","تم طردك من هذا السيرفر.");destroyPeer()} break }
     case "toast":{ toast(data.text); break }
     case "error":{ if(data.text==="no-server")setConn("off","ما لقينا سيرفر بهذا الكود."); break }
-    case "voice-state":{ const m=members.get(data.from);if(m){m.voiceChan=data.chan;m.micOn=data.micOn;m.camOn=data.camOn;renderVoiceChannels();renderVoiceStage();if(data.sfuSession)m.sfuSession=data.sfuSession;if(sfuMode&&data.chan===inVoice&&data.sfuSession)subscribeSFU(data.from,data.sfuSession);else maybeCall(data.from)} break }
+    case "voice-state":{ const m=members.get(data.from);if(m){m.voiceChan=data.chan;m.micOn=data.micOn;m.camOn=data.camOn;m.sfuSession=data.sfuSession||null;m.tracks=data.tracks||[];m.epoch=data.epoch||null;
+      renderVoiceChannels();renderVoiceStage();syncVoiceSubscriptions()} break }
   }
 }
 const unread=new Set();
 function markUnread(chan){unread.add(chan);renderChannels()}
 
 /* ---------- Demo mode (local exploration, simulated members) ---------- */
-const DEMO_BOTS=[{id:"bot1",name:"سارة",color:COLORS[4],status:"تلعب 🎮",presence:"on",role:"mod"},{id:"bot2",name:"يوسف",color:COLORS[1],status:"متصل",presence:"on",role:"member"},{id:"bot3",name:"نور",color:COLORS[2],status:"بعيد",presence:"away",role:"member"}];
+const DEMO_BOTS=[{id:"bot1",name:"سارة",color:COLORS[4],status:"تلعب 🎮",presence:"on",role:"admin"},{id:"bot2",name:"يوسف",color:COLORS[1],status:"متصل",presence:"on",role:"member"},{id:"bot3",name:"نور",color:COLORS[2],status:"بعيد",presence:"away",role:"member"}];
 function startDemo(){
   cur=newServer("Legacy — تجربة",true); cur.code="DEMO01";
   members=new Map([[me.id,{...me,role:"owner",voiceChan:null}],...DEMO_BOTS.map(b=>[b.id,{...b,voiceChan:b.id==="bot1"?"v1":null}])]);
@@ -238,22 +273,27 @@ function renderRail(){
 function renderChannels(){
   if(!cur)return;
   $("#server-name").textContent=cur.name; $("#invite-code").textContent=cur.code;
+  $("#add-text-ch").classList.toggle("hidden",!canMod());
+  $("#add-voice-ch").classList.toggle("hidden",!canMod());
+  const ss=$("#btn-server-settings"); if(ss)ss.classList.toggle("hidden",!canAdmin());
   const tc=cur.channels.filter(c=>c.type==="text"), vc=cur.channels.filter(c=>c.type==="voice");
-  $("#text-channels").innerHTML=tc.map(c=>`<button class="chan ${curChan===c.id?"active":""}" data-id="${c.id}"><span>#</span>${esc(c.name)}${unread.has(c.id)?'<span class="badge">!</span>':""}</button>`).join("");
-  $$("#text-channels .chan").forEach(b=>b.onclick=()=>selectChannel(b.dataset.id));
+  const manage=c=>canMod()?`<span class="chan-manage" data-manage="${c.id}" title="إدارة القناة">⚙</span>`:"";
+  $("#text-channels").innerHTML=tc.map(c=>`<button class="chan ${curChan===c.id?"active":""}" data-id="${c.id}"><span>#</span>${esc(c.name)}${unread.has(c.id)?'<span class="badge">!</span>':""}${manage(c)}</button>`).join("");
+  $$("#text-channels .chan").forEach(b=>b.onclick=e=>{if(e.target.dataset.manage)return channelManageFlow(e.target.dataset.manage);selectChannel(b.dataset.id)});
   $("#voice-channels").innerHTML=vc.map(c=>{
     const inC=memberList().filter(m=>m.voiceChan===c.id);
-    return `<button class="chan ${inVoice===c.id?"active":""}" data-id="${c.id}"><span>🔊</span>${esc(c.name)}${inC.length?`<span class="badge" style="background:var(--accent);color:#06251d">${inC.length}</span>`:""}</button>
+    return `<button class="chan ${inVoice===c.id?"active":""}" data-id="${c.id}"><span>🔊</span>${esc(c.name)}${inC.length?`<span class="badge" style="background:var(--accent);color:#06251d">${inC.length}</span>`:""}${manage(c)}</button>
     ${inC.length?`<div class="voice-members">${inC.map(m=>`<span>${m.micOn===false?"🔇":"🎙️"} ${esc(m.name)}${m.camOn?" 📷":""}</span>`).join("")}</div>`:""}`;
   }).join("");
-  $$("#voice-channels .chan").forEach(b=>b.onclick=()=>inVoice===b.dataset.id?leaveVoice():joinVoice(b.dataset.id));
+  $$("#voice-channels .chan").forEach(b=>b.onclick=e=>{if(e.target.dataset.manage)return channelManageFlow(e.target.dataset.manage);inVoice===b.dataset.id?leaveVoice():joinVoice(b.dataset.id)});
 }
+function renderVoiceChannels(){renderChannels()}
 function renderMembers(){
-  const list=memberList().sort((a,b)=>({owner:0,mod:1,member:2}[a.role]-{owner:0,mod:1,member:2}[b.role]));
+  const list=memberList().sort((a,b)=>ROLES[normRole(b.role)].rank-ROLES[normRole(a.role)].rank);
   $("#member-count").textContent=list.length?`(${list.length})`:"";
   $("#members").innerHTML=list.map(m=>`<button class="member" data-id="${m.id}">${avatarHTML(m,`<span class="presence ${m.presence==="away"?"away":m.presence==="off"?"off":""}"></span>`)}
     <span class="member-meta"><b>${esc(m.name)}${m.id===me.id?" (أنت)":""}</b><small>${esc(m.status||"متصل")}${m.voiceChan?" • في الصوتي 🔊":""}</small></span>
-    <span class="role-tag ${m.role==="mod"?"mod":m.role==="member"?"member-r":""}">${roleName(m.role)}</span></button>`).join("");
+    <span class="role-tag role-${normRole(m.role)}">${roleName(m.role)}</span></button>`).join("");
   $$("#members .member").forEach(b=>b.onclick=()=>memberMenu(b.dataset.id));
 }
 function chanName(id){
@@ -266,7 +306,9 @@ function selectChannel(id){
   $("#chan-icon").textContent=id.startsWith("dm:")?"💬":"#";
   $("#chan-name").textContent=chanName(id).replace(/^💬 /,"");
   $("#chan-topic").textContent=ch?.topic||(id.startsWith("dm:")?"رسالة خاصة داخل السيرفر":"");
-  $("#input").placeholder=`اكتب في ${chanName(id)}…`;
+  const locked=!id.startsWith("dm:")&&!canChat();
+  $("#input").disabled=locked; $("#btn-send").disabled=locked;
+  $("#input").placeholder=locked?"أنت ضيف: القراءة فقط حتى يفعّل المالك كتابة الضيوف":`اكتب في ${chanName(id)}…`;
   renderChannels(); renderMessages(true); $("#sidebar").classList.remove("open");
 }
 function renderMessages(scroll=false){
@@ -315,7 +357,7 @@ function msgAction(act,id){
   const m=findMsg(id); if(!m)return;
   if(act==="react")toggleReaction(id,"❤️");
   if(act==="reply"){replyTo={id:m.id,authorName:m.authorName,text:m.text||"صورة"};renderReplyBar();$("#input").focus()}
-  if(act==="pin"){if(!canMod()&&m.authorId!==me.id)return toast("التثبيت للمالك والمشرفين");m.pinned=!m.pinned;saveServers();renderMessages();send({t:"pin",chan:curChan,msgId:id,pinned:m.pinned});toast(m.pinned?"تم التثبيت 📌":"أُلغي التثبيت")}
+  if(act==="pin"){if(!canMod()&&m.authorId!==me.id)return toast("التثبيت للمشرفين أو صاحب الرسالة");m.pinned=!m.pinned;saveServers();renderMessages();send({t:"pin",chan:curChan,msgId:id,pinned:m.pinned});toast(m.pinned?"تم التثبيت 📌":"أُلغي التثبيت")}
 }
 function toggleReaction(id,emoji){
   const m=findMsg(id); if(!m)return;
@@ -358,92 +400,203 @@ function enterServer(){
   renderAll();
 }
 
-/* ---------- Voice / video mesh ---------- */
-async function getMedia(withVideo){
-  const constraints={audio:settings.micId?{deviceId:{exact:settings.micId}}:true,
-    video:withVideo?(settings.camId?{deviceId:{exact:settings.camId},width:{ideal:640}}:{width:{ideal:640}}):false};
-  return navigator.mediaDevices.getUserMedia(constraints);
+/* ---------- Voice / video (Cloudflare Realtime SFU, PeerJS mesh fallback) ----------
+   Root-cause notes (2026-12-27 glitches): subscribing before the publisher's packets
+   reach the SFU returns per-track not_found_track_error with HTTP 200 — the old code
+   ignored it and never retried, so audio was one-way or absent depending on timing.
+   The camera track was also never published in SFU mode. This layer therefore:
+   announces exactly which tracks exist (+epoch), checks every track result, retries
+   subscriptions with backoff, publishes camera on toggle via renegotiation, keeps
+   remote streams persistent across re-renders, and surfaces errors with a retry. */
+function mediaErrorText(e,kind){
+  const name=e?.name||"";
+  if(name==="NotAllowedError")return kind==="cam"?"رفض المتصفح إذن الكاميرا — اسمح من إعدادات الموقع وحاول مجدداً":"رفض المتصفح إذن الميكروفون — اسمح من إعدادات الموقع وحاول مجدداً";
+  if(name==="NotFoundError"||name==="OverconstrainedError")return kind==="cam"?"ما لقينا كاميرا متاحة على هذا الجهاز":"ما لقينا ميكروفوناً متاحاً على هذا الجهاز";
+  if(name==="NotReadableError")return kind==="cam"?"الكاميرا مستخدمة من تطبيق آخر":"الميكروفون مستخدم من تطبيق آخر";
+  return kind==="cam"?"تعذّر تشغيل الكاميرا":"تعذّر الوصول للميكروفون";
+}
+async function getMic(){
+  const base={echoCancellation:true,noiseSuppression:true,autoGainControl:true};
+  try{return await navigator.mediaDevices.getUserMedia({audio:settings.micId?{...base,deviceId:{ideal:settings.micId}}:base})}
+  catch(e){if(settings.micId){settings.micId="";saveSettings();return navigator.mediaDevices.getUserMedia({audio:base})}throw e}
+}
+async function getCam(){
+  const base={width:{ideal:640},height:{ideal:480},frameRate:{ideal:24}};
+  try{return await navigator.mediaDevices.getUserMedia({video:settings.camId?{...base,deviceId:{ideal:settings.camId}}:base})}
+  catch(e){if(settings.camId){settings.camId="";saveSettings();return navigator.mediaDevices.getUserMedia({video:base})}throw e}
+}
+function myTracks(){
+  if(!localStream)return [];
+  const t=[];
+  if(localStream.getAudioTracks().length)t.push("mic");
+  if(localStream.getVideoTracks().length)t.push(screenStream?"screen":"camera");
+  return t;
+}
+function announceVoice(){
+  const m=members.get(me.id);
+  if(m){m.voiceChan=inVoice;m.micOn=micOn;m.camOn=camOn;m.sfuSession=sfuPub?.sessionId||null;m.tracks=myTracks();m.epoch=voiceEpoch}
+  send({t:"voice-state",from:me.id,chan:inVoice,micOn,camOn,sfuSession:sfuPub?.sessionId||null,tracks:myTracks(),epoch:voiceEpoch});
 }
 async function joinVoice(chanId){
-  if(inVoice===chanId)return;
+  if(voiceJoining||inVoice===chanId)return;
   if(inVoice)leaveVoice(true);
+  voiceJoining=true; voiceError=""; voiceEpoch=uid();
+  inVoice=chanId; micOn=canSpeak(); camOn=camOn&&canSpeak()&&!settings.lightMode;
+  renderChannels(); renderVoiceStage(); renderMe();
   try{
-    localStream=await getMedia(camOn&&!settings.lightMode);
+    if(canSpeak()){
+      const micStream=await getMic();
+      localStream=new MediaStream(micStream.getAudioTracks());
+      localStream.getAudioTracks().forEach(t=>t.enabled=micOn);
+      if(camOn){
+        try{const cs=await getCam();cs.getVideoTracks().forEach(t=>localStream.addTrack(t))}
+        catch(e){camOn=false;toast(mediaErrorText(e,"cam")+" — دخلت بالصوت فقط")}
+      }
+    }else{
+      localStream=new MediaStream(); micOn=false; camOn=false;
+      toast("دخلت كضيف: استماع فقط 🎧");
+    }
+    sfuMode=false;
+    if(usingWorker&&sfuToken){
+      try{await publishSFU();sfuMode=true}
+      catch(e){console.warn("SFU publish failed",e);voiceError="تعذّر بدء المكالمة عبر الخادم — اضغط إعادة المحاولة";}
+    }
+    announceVoice();
+    sndJoin(); renderChannels(); renderVoiceStage(); renderMe();
+    syncVoiceSubscriptions();
+    if(!voiceError)toast("دخلت "+chanName(chanId)+" 🔊");
   }catch(e){
-    toast("ما قدرنا نوصل للميكروفون — اسمح للمتصفح وحاول مجدداً"); return;
+    voiceError=mediaErrorText(e,"mic");
+    toast(voiceError);
+    inVoice=null; localStream?.getTracks().forEach(t=>t.stop()); localStream=null;
+    renderChannels(); renderVoiceStage(); renderMe();
+  }finally{voiceJoining=false;renderVoiceStage()}
+}
+function syncVoiceSubscriptions(){
+  if(!inVoice)return;
+  for(const other of memberList()){
+    if(other.id===me.id)continue;
+    if(other.voiceChan===inVoice){
+      if(sfuMode&&other.sfuSession)subscribeSFU(other);
+      else if(!sfuMode)maybeCall(other.id);
+    }else closeSub(other.id);
   }
-  inVoice=chanId; micOn=true;
-  sfuMode=false;
-  if(usingWorker&&RTC_WORKER){try{await publishSFU();sfuMode=true}catch(e){console.warn("SFU publish failed, mesh fallback",e);sfuMode=false}}
-  const m=members.get(me.id); if(m){m.voiceChan=chanId;m.micOn=true;m.camOn=camOn}
-  send({t:"voice-state",from:me.id,chan:chanId,micOn,camOn,sfuSession:sfuPub?.sessionId||null});
-  const mm=members.get(me.id); if(mm)mm.sfuSession=sfuPub?.sessionId||null;
-  sndJoin(); renderChannels(); renderVoiceStage(); renderMe();
-  for(const other of memberList()){if(sfuMode&&other.voiceChan===chanId&&other.sfuSession)subscribeSFU(other.id,other.sfuSession);else maybeCall(other.id)}
-  toast("دخلت "+chanName(chanId)+" 🔊");
+  // Drop subs for members who vanished entirely.
+  for(const id of [...sfuSubs.keys()])if(!members.has(id))closeSub(id);
+}
+function closeSub(memberId){
+  const sub=sfuSubs.get(memberId);
+  if(sub){sub.dead=true;clearTimeout(sub.retryTimer);try{sub.pc.close()}catch{}sfuSubs.delete(memberId)}
+  remoteStreams.delete(memberId); analysers.delete("sfu:"+memberId);
 }
 function maybeCall(otherId){
   if(!inVoice||otherId===me.id||mediaCalls.has(otherId)||isDemo())return;
   const other=members.get(otherId);
   if(!other||other.voiceChan!==inVoice||!other.peerId||!peer||!localStream)return;
-  // Deterministic caller to avoid double calls: smaller id calls
-  if(me.id>otherId)return;
+  if(me.id>otherId)return; // deterministic caller avoids double calls
   const call=peer.call(other.peerId,localStream,{metadata:{fromId:me.id,chan:inVoice}});
   if(call)wireCall(otherId,call);
 }
 function wireCall(otherId,call){
   if(mediaCalls.has(otherId)){try{call.close()}catch{}return}
   mediaCalls.set(otherId,call);
-  call.on("stream",stream=>{
-    const tile=document.querySelector(`.tile[data-id="${otherId}"]`);
-    if(tile){let v=tile.querySelector("video");if(!v){v=document.createElement("video");v.autoplay=true;v.playsInline=true;tile.prepend(v)}v.srcObject=stream;v.muted=settings.deafen;tile.querySelector(".tile-avatar")?.classList.toggle("hidden",stream.getVideoTracks().some(t=>t.enabled))}
-    watchLevel("r:"+otherId,stream,otherId);
-    updateQuality();
-  });
-  call.on("close",()=>{mediaCalls.delete(otherId);renderVoiceStage()});
+  call.on("stream",stream=>{remoteStreams.set(otherId,stream);watchLevel("r:"+otherId,stream,otherId);renderVoiceStage();updateQuality()});
+  call.on("close",()=>{mediaCalls.delete(otherId);remoteStreams.delete(otherId);renderVoiceStage()});
   call.on("error",()=>{mediaCalls.delete(otherId)});
 }
 function leaveVoice(silent=false){
   if(!inVoice&&!localStream)return;
+  const was=inVoice;
   for(const c of mediaCalls.values())try{c.close()}catch{}
   mediaCalls.clear();
-  sfuPub?.pc?.close(); sfuPub=null;
-  for(const sub of sfuSubs.values())sub.pc?.close(); sfuSubs.clear(); sfuMode=false;
+  if(sfuPub){closeSFUSession(sfuPub);sfuPub=null}
+  for(const id of [...sfuSubs.keys()])closeSub(id);
+  sfuMode=false; voiceError="";
   localStream?.getTracks().forEach(t=>t.stop()); localStream=null;
   screenStream?.getTracks().forEach(t=>t.stop()); screenStream=null;
-  const was=inVoice; inVoice=null; camOn=false;
-  const m=members.get(me.id); if(m){m.voiceChan=null;m.camOn=false}
-  if(was&&!silent){send({t:"voice-state",from:me.id,chan:null,micOn,camOn:false});sndLeave()}
+  inVoice=null; camOn=false; voiceEpoch=null;
+  const m=members.get(me.id); if(m){m.voiceChan=null;m.camOn=false;m.sfuSession=null;m.tracks=[]}
+  if(was&&!silent){send({t:"voice-state",from:me.id,chan:null,micOn,camOn:false,sfuSession:null,tracks:[],epoch:null});sndLeave()}
   renderChannels(); renderVoiceStage(); renderMe();
+}
+async function retryVoice(){
+  if(!inVoice)return;
+  const chan=inVoice;
+  voiceError=""; renderVoiceStage();
+  if(canSpeak()&&!sfuPub&&usingWorker&&sfuToken){
+    try{await publishSFU();sfuMode=true}catch(e){voiceError="لسه ما قدرنا نبدأ المكالمة — تحقق من الإنترنت وحاول مجدداً";renderVoiceStage();return}
+  }
+  announceVoice(); syncVoiceSubscriptions(); renderVoiceStage();
+  toast("أعدنا محاولة الاتصال بالمكالمة 🔄");
+}
+function attachRemote(tile,memberId){
+  const stream=remoteStreams.get(memberId);
+  if(!stream)return;
+  let v=tile.querySelector("video");
+  if(!v){v=document.createElement("video");v.autoplay=true;v.playsInline=true;tile.prepend(v)}
+  if(v.srcObject!==stream)v.srcObject=stream;
+  v.muted=settings.deafen;
+  tile.querySelector(".tile-avatar")?.classList.toggle("hidden",stream.getVideoTracks().some(t=>t.readyState==="live"));
+  playSafe(v);
+}
+let soundBlocked=false;
+function playSafe(v){
+  const p=v.play?.();
+  if(p&&p.catch)p.catch(()=>{if(!v.muted){soundBlocked=true;renderVoiceStage()}});
 }
 function renderVoiceStage(){
   const stage=$("#voice-stage");
   const inC=inVoice?memberList().filter(m=>m.voiceChan===inVoice):[];
-  if(!inVoice||!inC.length){stage.classList.add("hidden");return}
+  if(!inVoice){stage.classList.add("hidden");return}
   stage.classList.remove("hidden");
   $("#voice-label").textContent="🔊 "+chanName(inVoice);
   const grid=$("#voice-grid");
   const existing=new Map([...grid.children].map(el=>[el.dataset.id,el]));
   grid.innerHTML="";
-  for(const m of inC){
+  const shown=inC.length?inC:[members.get(me.id)||{id:me.id,name:me.name,color:me.color,micOn,camOn}];
+  for(const m of shown){
     let tile=existing.get(m.id);
     if(!tile){
       tile=document.createElement("div");tile.className="tile";tile.dataset.id=m.id;
-      tile.innerHTML=`<div class="tile-avatar" style="background:${esc(m.color)}">${esc((m.name||"؟")[0])}</div><span class="tile-name">${esc(m.name)}${m.id===me.id?" (أنت)":""}</span>`;
-      if(m.id===me.id&&localStream){const v=document.createElement("video");v.autoplay=true;v.playsInline=true;v.muted=true;v.srcObject=localStream;tile.prepend(v);tile.querySelector(".tile-avatar").classList.toggle("hidden",camOn)}
+      tile.innerHTML=`<div class="tile-avatar" style="background:${esc(m.color)}">${esc((m.name||"؟")[0])}</div><span class="tile-name"></span>`;
     }
     tile.querySelector(".tile-name").textContent=`${m.micOn===false?"🔇 ":""}${m.name}${m.id===me.id?" (أنت)":""}`;
     grid.appendChild(tile);
+    if(m.id===me.id){
+      if(localStream&&(screenStream||localStream.getVideoTracks().length)){
+        let v=tile.querySelector("video");
+        if(!v){v=document.createElement("video");v.autoplay=true;v.playsInline=true;v.muted=true;tile.prepend(v)}
+        const src=screenStream||localStream;
+        if(v.srcObject!==src)v.srcObject=src;
+        v.muted=true; playSafe(v);
+        tile.querySelector(".tile-avatar")?.classList.toggle("hidden",camOn||!!screenStream);
+      }else tile.querySelector(".tile-avatar")?.classList.remove("hidden");
+    }else attachRemote(tile,m.id);
   }
+  let bar=$("#voice-alert");
+  if(voiceJoining||voiceError||soundBlocked){
+    if(!bar){bar=document.createElement("div");bar.id="voice-alert";stage.insertBefore(bar,$("#voice-bar"))}
+    bar.innerHTML=voiceJoining?`⏳ جارٍ الاتصال بالمكالمة…`
+      :voiceError?`⚠️ ${esc(voiceError)} <button id="vc-retry" class="ghost small">إعادة المحاولة</button>`
+      :`🔇 المتصفح منع تشغيل الصوت تلقائياً <button id="vc-unlock" class="ghost small">تشغيل الصوت</button>`;
+    const r=$("#vc-retry"); if(r)r.onclick=retryVoice;
+    const u=$("#vc-unlock"); if(u)u.onclick=()=>{soundBlocked=false;$$("#voice-grid video").forEach(v=>{if(v.srcObject!==localStream){v.muted=settings.deafen;playSafe(v)}});renderVoiceStage()};
+  }else if(bar)bar.remove();
   updateQuality();
 }
 function updateQuality(){
-  const n=mediaCalls.size;
-  $("#voice-quality").textContent=inVoice?(isDemo()?"تجربة محلية":sfuMode?"متصل عبر Cloudflare SFU ☁️":n?`متصل بـ ${n} • Mesh`:"بانتظار انضمام الآخرين…"):"";
+  const el=$("#voice-quality"); if(!el)return;
+  if(!inVoice){el.textContent="";return}
+  if(isDemo()){el.textContent="تجربة محلية";return}
+  if(voiceJoining){el.textContent="جارٍ الاتصال…";return}
+  const others=memberList().filter(m=>m.id!==me.id&&m.voiceChan===inVoice);
+  const connected=[...sfuSubs.values()].filter(s=>s.connected).length+mediaCalls.size;
+  el.textContent=sfuMode?`Cloudflare SFU ☁️ • متصل بـ ${connected}/${others.length}`:others.length?`Mesh • متصل بـ ${mediaCalls.size}/${others.length}`:"بانتظار انضمام الآخرين…";
 }
 function watchLevel(key,stream,memberId){
   try{
     audioCtx=audioCtx||new (window.AudioContext||window.webkitAudioContext)();
+    if(audioCtx.state==="suspended")audioCtx.resume().catch(()=>{});
     const src=audioCtx.createMediaStreamSource(stream),an=audioCtx.createAnalyser();
     an.fftSize=256; src.connect(an);
     analysers.set(key,{an,data:new Uint8Array(an.frequencyBinCount),memberId});
@@ -457,100 +610,220 @@ setInterval(()=>{
   }
 },180);
 async function toggleMic(){
+  if(inVoice&&!canSpeak())return toast("أنت ضيف: استماع فقط 🎧");
   micOn=!micOn;
   localStream?.getAudioTracks().forEach(t=>t.enabled=micOn);
-  const m=members.get(me.id); if(m)m.micOn=micOn;
-  if(inVoice)send({t:"voice-state",from:me.id,chan:inVoice,micOn,camOn});
+  if(inVoice)announceVoice();
   renderMe(); renderVoiceChannels(); toast(micOn?"الميكروفون شغال 🎙️":"تم الكتم 🔇");
 }
 async function toggleCam(){
+  if(inVoice&&!canSpeak())return toast("أنت ضيف: استماع فقط 🎧");
   if(settings.lightMode&&!camOn)return toast("الوضع الخفيف شغال: صوت فقط. أطفئه من الإعدادات للكاميرا.");
-  camOn=!camOn;
-  if(inVoice&&localStream){
-    if(camOn&&!localStream.getVideoTracks().length){
-      try{const vs=await getMedia(true);vs.getVideoTracks().forEach(t=>localStream.addTrack(t));
-        for(const c of mediaCalls.values()){const sender=c.peerConnection?.getSenders().find(s=>s.track?.kind==="video");if(sender)sender.replaceTrack(localStream.getVideoTracks()[0]);else c.peerConnection?.addTrack(localStream.getVideoTracks()[0],localStream)}
-      }catch{camOn=false;toast("تعذّر تشغيل الكاميرا")}
-    }
-    localStream.getVideoTracks().forEach(t=>t.enabled=camOn);
-    const m=members.get(me.id); if(m)m.camOn=camOn;
-    send({t:"voice-state",from:me.id,chan:inVoice,micOn,camOn});
-    const tile=document.querySelector(`.tile[data-id="${me.id}"]`);
-    if(tile){let v=tile.querySelector("video");if(!v){v=document.createElement("video");v.autoplay=true;v.playsInline=true;v.muted=true;tile.prepend(v)}v.srcObject=localStream;tile.querySelector(".tile-avatar")?.classList.toggle("hidden",camOn)}
+  if(!inVoice){camOn=!camOn;renderMe();toast(camOn?"الكاميرا ستشتغل عند دخول الصوتي 📷":"الكاميرا مطفأة");return}
+  if(!camOn){
+    try{
+      if(!localStream.getVideoTracks().length){
+        const cs=await getCam();
+        cs.getVideoTracks().forEach(t=>localStream.addTrack(t));
+        await publishCameraTrack();
+      }
+      camOn=true;
+      localStream.getVideoTracks().forEach(t=>t.enabled=true);
+    }catch(e){camOn=false;toast(mediaErrorText(e,"cam"));renderMe();return}
+  }else{
+    camOn=false;
+    localStream.getVideoTracks().forEach(t=>t.enabled=false);
   }
-  renderMe(); renderVoiceChannels();
+  announceVoice(); renderMe(); renderVoiceChannels(); renderVoiceStage();
+}
+async function publishCameraTrack(){
+  const track=localStream.getVideoTracks()[0];
+  if(!track)return;
+  if(sfuMode&&sfuPub){
+    if(sfuPub.senders.camera){await sfuPub.senders.camera.replaceTrack(track);return}
+    // Adding a track to a live SFU session is unreliable (425 Too Early); republish
+    // mic+camera in a fresh session and bump epoch so peers re-subscribe cleanly.
+    const old=sfuPub; sfuPub=null;
+    await publishSFU();
+    voiceEpoch=uid();
+    closeSFUSession(old);
+    return;
+  }
+  for(const c of mediaCalls.values()){
+    const sender=c.peerConnection?.getSenders().find(s=>s.track?.kind==="video");
+    if(sender)await sender.replaceTrack(track);
+    else c.peerConnection?.addTrack(track,localStream);
+  }
 }
 async function shareScreen(){
   if(!inVoice)return toast("ادخل قناة صوتية أولاً");
+  if(!canSpeak())return toast("أنت ضيف: استماع فقط 🎧");
   if(!navigator.mediaDevices.getDisplayMedia)return toast("مشاركة الشاشة غير مدعومة على هذا الجهاز/المتصفح");
   try{
     screenStream=await navigator.mediaDevices.getDisplayMedia({video:true});
     const track=screenStream.getVideoTracks()[0];
-    for(const c of mediaCalls.values()){const s=c.peerConnection?.getSenders().find(x=>x.track?.kind==="video");if(s)s.replaceTrack(track);else c.peerConnection?.addTrack(track,localStream)}
-    const tile=document.querySelector(`.tile[data-id="${me.id}"] video`); if(tile)tile.srcObject=screenStream;
-    track.onended=()=>{const t=document.querySelector(`.tile[data-id="${me.id}"] video`);if(t)t.srcObject=localStream};
+    if(!localStream.getVideoTracks().length){
+      localStream.addTrack(track.clone());
+      camOn=true; await publishCameraTrack();
+    }else if(sfuPub?.senders.camera)await sfuPub.senders.camera.replaceTrack(track);
+    for(const c of mediaCalls.values()){const s=c.peerConnection?.getSenders().find(x=>x.track?.kind==="video");if(s)await s.replaceTrack(track)}
+    announceVoice(); renderVoiceStage();
+    track.onended=async()=>{
+      screenStream=null;
+      const cam=localStream.getVideoTracks()[0];
+      if(sfuPub?.senders.camera&&cam)await sfuPub.senders.camera.replaceTrack(camOn?cam:null).catch(()=>{});
+      announceVoice(); renderVoiceStage();
+    };
     toast("تشارك شاشتك 🖥️");
-  }catch{toast("أُلغيت مشاركة الشاشة")}
+  }catch{screenStream=null;toast("أُلغيت مشاركة الشاشة")}
 }
 function toggleDeafen(){
   settings.deafen=!settings.deafen; saveSettings();
-  $$("#voice-grid video").forEach(v=>{if(!v.muted||v.srcObject!==localStream)v.muted=settings.deafen});
+  $$("#voice-grid video").forEach(v=>{if(v.srcObject!==localStream&&v.srcObject!==screenStream){v.muted=settings.deafen;if(!settings.deafen)playSafe(v)}});
   renderMe(); toast(settings.deafen?"إصمات: ما تسمع أحد 🎧":"رجع الصوت 🔊");
 }
 
-
-/* ---------- Cloudflare Realtime SFU voice ---------- */
+/* ---------- Cloudflare Realtime SFU ---------- */
+let iceCache=null,iceCacheAt=0;
 async function iceServers(){
-  try{const r=await fetch(RTC_WORKER+"/ice",{method:"POST"});const d=await r.json();if(d.iceServers)return d.iceServers}catch{}
+  if(iceCache&&Date.now()-iceCacheAt<30*60000)return iceCache;
+  try{
+    const r=await fetch(RTC_WORKER+"/ice",{method:"POST",headers:{Authorization:"Bearer "+(sfuToken||"")}});
+    const d=await r.json();
+    if(d.iceServers){iceCache=d.iceServers;iceCacheAt=Date.now();return iceCache}
+  }catch{}
   return [{urls:["stun:stun.cloudflare.com:3478"]}];
 }
-async function sfuApi(path,method,body){
-  const r=await fetch(RTC_WORKER+path,{method,headers:{"Content-Type":"application/json"},body:body?JSON.stringify(body):undefined});
-  const d=await r.json().catch(()=>({}));
-  if(!r.ok)throw new Error("SFU "+r.status+" "+JSON.stringify(d).slice(0,160));
-  return d;
+async function sfuApi(path,method,body,timeoutMs=15000){
+  const ctl=new AbortController();
+  const timer=setTimeout(()=>ctl.abort(),timeoutMs);
+  try{
+    const r=await fetch(RTC_WORKER+path,{method,signal:ctl.signal,
+      headers:{"Content-Type":"application/json",Authorization:"Bearer "+(sfuToken||"")},
+      body:body?JSON.stringify(body):undefined});
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok)throw new Error("SFU "+r.status+" "+(d.text||JSON.stringify(d).slice(0,160)));
+    return d;
+  }finally{clearTimeout(timer)}
 }
-async function waitIce(pc){if(pc.iceGatheringState==="complete")return;await new Promise(res=>{const t=setTimeout(res,2500);pc.addEventListener("icecandidate",e=>{if(!e.candidate){clearTimeout(t);res()}})})}
+function waitIce(pc,ms=3000){
+  if(pc.iceGatheringState==="complete")return Promise.resolve();
+  return new Promise(res=>{const t=setTimeout(res,ms);
+    pc.addEventListener("icecandidate",e=>{if(!e.candidate){clearTimeout(t);res()}})});
+}
+function waitConnected(pc,ms=8000){
+  if(pc.connectionState==="connected")return Promise.resolve(true);
+  return new Promise(res=>{
+    const t=setTimeout(()=>res(false),ms);
+    pc.addEventListener("connectionstatechange",()=>{
+      if(pc.connectionState==="connected"){clearTimeout(t);res(true)}
+      if(["failed","closed"].includes(pc.connectionState)){clearTimeout(t);res(false)}
+    });
+  });
+}
 async function publishSFU(){
   const pc=new RTCPeerConnection({iceServers:await iceServers(),bundlePolicy:"max-bundle"});
-  const tracks=[];
+  const senders={}; const tracks=[];
   for(const track of localStream.getTracks()){
+    const name=track.kind==="audio"?"mic":"camera";
     const tr=pc.addTransceiver(track,{direction:"sendonly"});
-    tracks.push({tr,name:track.kind==="audio"?"mic":"camera"});
+    senders[name]=tr.sender;
+    tracks.push({tr,trackName:name});
   }
-  const offer=await pc.createOffer(); await pc.setLocalDescription(offer); await waitIce(pc);
+  if(!tracks.length){pc.close();sfuPub=null;return null} // guest listen-only: nothing to publish
   const sess=await sfuApi("/sfu/session","POST",{});
-  const sessionId=sess.sessionId; if(!sessionId)throw new Error("no sessionId");
-  const res=await sfuApi(`/sfu/session/${sessionId}/tracks`,"POST",{
+  if(!sess.sessionId){pc.close();throw new Error("no sessionId")}
+  const offer=await pc.createOffer(); await pc.setLocalDescription(offer); await waitIce(pc);
+  const res=await sfuApi(`/sfu/session/${sess.sessionId}/tracks`,"POST",{
     sessionDescription:{type:"offer",sdp:pc.localDescription.sdp},
-    tracks:tracks.map(t=>({location:"local",mid:t.tr.mid,trackName:t.name}))});
+    tracks:tracks.map(t=>({location:"local",mid:t.tr.mid,trackName:t.trackName}))});
   if(res.sessionDescription)await pc.setRemoteDescription(res.sessionDescription);
-  sfuPub={pc,sessionId};
-  return sessionId;
+  const bad=(res.tracks||[]).filter(t=>t.errorCode);
+  if(bad.length===tracks.length){pc.close();throw new Error("publish rejected: "+bad[0].errorCode)}
+  sfuPub={pc,sessionId:sess.sessionId,senders};
+  pc.addEventListener("connectionstatechange",()=>{
+    if(pc.connectionState==="failed"&&inVoice){voiceError="انقطع اتصال المكالمة — اضغط إعادة المحاولة";renderVoiceStage()}
+  });
+  await waitConnected(pc,6000); // announce after media flows when possible; subscribers retry regardless
+  return sess.sessionId;
 }
-async function subscribeSFU(memberId,pubSession){
-  if(!inVoice||memberId===me.id||sfuSubs.has(memberId))return;
-  const pc=new RTCPeerConnection({iceServers:await iceServers(),bundlePolicy:"max-bundle"});
-  const sub={pc,sessionId:null}; sfuSubs.set(memberId,sub);
-  const remoteStream=new MediaStream();
-  pc.ontrack=e=>{
-    remoteStream.addTrack(e.track);
-    const tile=document.querySelector(`.tile[data-id="${memberId}"]`);
-    if(tile){let v=tile.querySelector("video");if(!v){v=document.createElement("video");v.autoplay=true;v.playsInline=true;tile.prepend(v)}v.srcObject=remoteStream;v.muted=settings.deafen;
-      tile.querySelector(".tile-avatar")?.classList.toggle("hidden",remoteStream.getVideoTracks().length>0)}
-    watchLevel("sfu:"+memberId,remoteStream,memberId); updateQuality();
-  };
+function closeSFUSession(pub){
+  try{sfuApi(`/sfu/session/${pub.sessionId}/close`,"PUT",{tracks:[{mid:"0"},{mid:"1"}],force:true},3000).catch(()=>{})}catch{}
+  try{pub.pc.close()}catch{}
+}
+async function subscribeSFU(other){
+  const memberId=other.id, pubSession=other.sfuSession, epoch=other.epoch;
+  const wanted=(other.tracks&&other.tracks.length?other.tracks:["mic"]).map(t=>t==="screen"?"camera":t);
+  let sub=sfuSubs.get(memberId);
+  if(sub&&(sub.pubSession!==pubSession||sub.epoch!==epoch)){closeSub(memberId);sub=null}
+  if(!sub){
+    const pc=new RTCPeerConnection({iceServers:await iceServers(),bundlePolicy:"max-bundle"});
+    sub={pc,sessionId:null,pubSession,epoch,tracks:new Set(),stream:new MediaStream(),connected:false,attempt:0,dead:false,retryTimer:null};
+    sfuSubs.set(memberId,sub);
+    remoteStreams.set(memberId,sub.stream);
+    pc.ontrack=e=>{
+      if(!sub.stream.getTracks().some(t=>t.id===e.track.id))sub.stream.addTrack(e.track);
+      watchLevel("sfu:"+memberId,sub.stream,memberId);
+      renderVoiceStage(); updateQuality();
+    };
+    pc.addEventListener("connectionstatechange",()=>{
+      sub.connected=pc.connectionState==="connected";
+      if(pc.connectionState==="failed"&&!sub.dead&&inVoice)scheduleSubRetry(other,sub,1000);
+      updateQuality();
+    });
+    try{
+      const sess=await sfuApi("/sfu/session","POST",{});
+      if(sub.dead)return;
+      sub.sessionId=sess.sessionId;
+    }catch(e){scheduleSubRetry(other,sub,1500);return}
+  }
+  const missing=wanted.filter(t=>!sub.tracks.has(t));
+  if(!missing.length)return;
+  await requestRemoteTracks(other,sub,missing);
+}
+async function requestRemoteTracks(other,sub,names){
+  if(sub.dead||!sub.sessionId)return;
   try{
-    const sess=await sfuApi("/sfu/session","POST",{}); sub.sessionId=sess.sessionId;
-    const res=await sfuApi(`/sfu/session/${sub.sessionId}/tracks`,"POST",{tracks:[
-      {location:"remote",sessionId:pubSession,trackName:"mic"},
-      {location:"remote",sessionId:pubSession,trackName:"camera"}]});
+    const res=await sfuApi(`/sfu/session/${sub.sessionId}/tracks`,"POST",{
+      tracks:names.map(n=>({location:"remote",sessionId:sub.pubSession,trackName:n}))});
+    if(sub.dead)return;
+    const ok=(res.tracks||[]).filter(t=>!t.errorCode).map(t=>t.trackName);
+    const bad=(res.tracks||[]).filter(t=>t.errorCode);
+    ok.forEach(n=>sub.tracks.add(n));
     if(res.sessionDescription){
-      await pc.setRemoteDescription(res.sessionDescription);
-      const ans=await pc.createAnswer(); await pc.setLocalDescription(ans); await waitIce(pc);
-      await sfuApi(`/sfu/session/${sub.sessionId}/renegotiate`,"PUT",{sessionDescription:{type:"answer",sdp:pc.localDescription.sdp}});
+      await sub.pc.setRemoteDescription(res.sessionDescription);
+      const ans=await sub.pc.createAnswer(); await sub.pc.setLocalDescription(ans); await waitIce(sub.pc);
+      await sfuApi(`/sfu/session/${sub.sessionId}/renegotiate`,"PUT",{sessionDescription:{type:"answer",sdp:sub.pc.localDescription.sdp}});
     }
-  }catch(e){console.warn("SFU subscribe failed",memberId,e);sfuSubs.delete(memberId);pc.close()}
+    if(bad.length){
+      // Publisher not sending yet (the one-way-audio root cause): retry until it is.
+      scheduleSubRetry(other,sub,Math.min(4000,700*(sub.attempt+1)),bad.map(t=>t.trackName));
+    }else{subAttempts.delete(other.id);sub.attempt=0;updateQuality()}
+  }catch(e){
+    console.warn("SFU subscribe failed",other.id,e);
+    scheduleSubRetry(other,sub,Math.min(5000,1000*(sub.attempt+1)),names);
+  }
+}
+function scheduleSubRetry(other,sub,delay,names){
+  if(sub.dead||sub.retryTimer)return;
+  const attempt=(subAttempts.get(other.id)||0)+1;
+  subAttempts.set(other.id,attempt); sub.attempt=attempt;
+  if(attempt>25){ // ~1 minute of retries, then surface it instead of hanging silently
+    voiceError="ما وصل صوت "+(other.name||"المشارك")+" — اضغط إعادة المحاولة";
+    renderVoiceStage(); return;
+  }
+  sub.retryTimer=setTimeout(()=>{
+    sub.retryTimer=null;
+    if(sub.dead||!inVoice)return;
+    const fresh=members.get(other.id);
+    if(!fresh||fresh.voiceChan!==inVoice)return;
+    // Fresh subscribe session per attempt: re-requesting tracks on the same SFU
+    // session returns 425 Too Early and stalls; a new session answers immediately.
+    const keepAttempt=subAttempts.get(other.id)||0;
+    closeSub(other.id);
+    subAttempts.set(other.id,keepAttempt);
+    subscribeSFU(fresh);
+  },delay);
 }
 
 /* ---------- Modals & features ---------- */
@@ -594,19 +867,72 @@ function openSavedServer(code){
 function memberMenu(id){
   const m=members.get(id); if(!m)return;
   const mine=id===me.id;
+  const targetRank=ROLES[normRole(m.role)].rank;
+  const canManage=!mine&&canAdmin()&&targetRank<myRank()&&m.role!=="owner";
+  const canPunish=!mine&&canMod()&&targetRank<myRank()&&m.role!=="owner";
+  const grantable=Object.keys(ROLES).filter(r=>ROLES[r].rank<myRank()&&r!=="owner");
   showModal(`<div style="text-align:center">${avatarHTML(m)}<h2 style="margin-top:10px">${esc(m.name)}</h2>
   <p class="muted">${roleName(m.role)} • ${esc(m.status||"متصل")}</p></div>
   <div class="welcome-actions">
   ${mine?`<button class="primary" id="mm-profile">تعديل ملفي</button>`:`<button class="primary" id="mm-dm">💬 رسالة خاصة</button>`}
-  ${!mine&&canMod()&&m.role!=="owner"?`<button class="ghost" id="mm-role">${m.role==="mod"?"إزالة المشرف":"ترقية لمشرف"}</button>
-  <button class="ghost" id="mm-mute">${cur.muted?.[id]?"فك الكتم":"كتم من الشات"}</button>
+  ${canManage?`<label>الرتبة<select id="mm-role-sel">${grantable.map(r=>`<option value="${r}" ${normRole(m.role)===r?"selected":""}>${ROLES[r].name}</option>`).join("")}</select></label>
+  <button class="ghost" id="mm-role">حفظ الرتبة</button>`:""}
+  ${canPunish?`<button class="ghost" id="mm-mute">${cur.muted?.[id]?"فك الكتم":"كتم من الشات"}</button>
   <button class="danger-btn" id="mm-kick">طرد من السيرفر</button>`:""}
   <button class="ghost" onclick="closeModal()">إغلاق</button></div>`);
   if(mine)$("#mm-profile").onclick=profileFlow;
   else $("#mm-dm").onclick=()=>{closeModal();cur.messages["dm:"+id]=cur.messages["dm:"+id]||[];selectChannel("dm:"+id);$("#sidebar").classList.remove("open")};
-  if($("#mm-role"))$("#mm-role").onclick=()=>{const r=m.role==="mod"?"member":"mod";cur.roles[id]=r;m.role=r;saveServers();renderMembers();send({t:"role",id,role:r});closeModal();toast("تم تحديث الدور")};
-  if($("#mm-mute"))$("#mm-mute").onclick=()=>{cur.muted=cur.muted||{};cur.muted[id]=!cur.muted[id];saveServers();send({t:"mute",id,muted:cur.muted[id]});closeModal()};
-  if($("#mm-kick"))$("#mm-kick").onclick=()=>{sendTo(id,{t:"kick",id});members.delete(id);guestConns.get(id)?.close();guestConns.delete(id);send({t:"presence",members:memberList()});renderMembers();closeModal();toast("تم الطرد")};
+  if($("#mm-role"))$("#mm-role").onclick=()=>{
+    const r=$("#mm-role-sel").value;
+    if(isDemo()){cur.roles[id]=r;m.role=r;renderMembers();closeModal();toast("تم تحديث الرتبة");return}
+    send({t:"role",id,role:r}); closeModal(); toast("أُرسل تحديث الرتبة — يظهر عند تأكيد الخادم");
+  };
+  if($("#mm-mute"))$("#mm-mute").onclick=()=>{send({t:"mute",id,muted:!cur.muted?.[id]});closeModal()};
+  if($("#mm-kick"))$("#mm-kick").onclick=()=>{
+    if(isDemo()){members.delete(id);renderMembers();closeModal();return}
+    send({t:"kick",id}); closeModal(); toast("أُرسل الطرد");
+  };
+}
+function channelManageFlow(id){
+  const c=cur.channels.find(x=>x.id===id); if(!c||!canMod())return;
+  showModal(`<h2>إدارة القناة ${c.type==="voice"?"🔊":"#"}</h2>
+  <label>الاسم<input id="cm-name" maxlength="32" value="${esc(c.name)}"></label>
+  <div class="row" style="margin-top:16px"><button class="ghost" onclick="closeModal()">إلغاء</button><button class="primary" id="cm-save">حفظ الاسم</button></div>
+  ${["c1","v1"].includes(id)?'<p class="muted">القناة الأساسية لا تُحذف.</p>':`<button class="danger-btn" id="cm-del" style="width:100%;margin-top:14px">حذف القناة نهائياً</button>`}`);
+  $("#cm-save").onclick=()=>{
+    const name=$("#cm-name").value.trim(); if(!name)return;
+    if(isDemo()){c.name=name;renderChannels()}else send({t:"channel-rename",id,name});
+    closeModal();
+  };
+  const del=$("#cm-del");
+  if(del)del.onclick=()=>{
+    if(isDemo()){cur.channels=cur.channels.filter(x=>x.id!==id);renderChannels()}
+    else send({t:"channel-del",id});
+    closeModal();
+  };
+}
+function serverSettingsFlow(){
+  if(!canAdmin())return toast("إعدادات السيرفر للمالك والمشرف العام فقط");
+  showModal(`<h2>إعدادات السيرفر ⚙️</h2>
+  <h3>الرتب والصلاحيات</h3>
+  <p class="muted" style="line-height:1.9">👑 مالك: كل شيء • 🛡️ مشرف عام: قنوات + رتب + كتم/طرد<br>
+  🎛️ مشرف قناة: إنشاء/حذف قنوات + كتم/طرد الأعضاء • 👤 عضو: شات وتكلم<br>
+  👀 ضيف: قراءة واستماع فقط (إلا ما تفعّله تحت)</p>
+  <div class="switch-row"><div><b>كتابة الضيوف</b><small>الضيف يقدر يكتب في الشات</small></div><button class="switch ${cur.guestChat?"on":""}" id="ss-gchat" aria-label="كتابة الضيوف"></button></div>
+  <div class="switch-row"><div><b>تكلم الضيوف</b><small>الضيف يقدر يتكلم ويشغّل كاميرا في الصوتي</small></div><button class="switch ${cur.guestSpeak?"on":""}" id="ss-gspeak" aria-label="تكلم الضيوف"></button></div>
+  <label>رتبة المنضم الجديد<select id="ss-default">
+    <option value="member" ${cur.defaultRole!=="guest"?"selected":""}>عضو — يكتب ويتكلم فوراً</option>
+    <option value="guest" ${cur.defaultRole==="guest"?"selected":""}>ضيف — قراءة واستماع حتى ترقّيه</option>
+  </select></label>
+  <div class="row" style="margin-top:16px"><button class="ghost" onclick="closeModal()">إلغاء</button><button class="primary" id="ss-save">حفظ</button></div>`);
+  let gchat=!!cur.guestChat, gspeak=!!cur.guestSpeak;
+  $("#ss-gchat").onclick=e=>{gchat=!gchat;e.target.classList.toggle("on",gchat)};
+  $("#ss-gspeak").onclick=e=>{gspeak=!gspeak;e.target.classList.toggle("on",gspeak)};
+  $("#ss-save").onclick=()=>{
+    const payload={t:"server-settings",guestChat:gchat,guestSpeak:gspeak,defaultRole:$("#ss-default").value};
+    if(isDemo()){Object.assign(cur,payload);renderAll()}else send(payload);
+    closeModal();
+  };
 }
 function profileFlow(){
   showModal(`<h2>ملفي</h2>
@@ -642,8 +968,18 @@ async function settingsFlow(){
   $$("#modal .theme-opt").forEach(b=>b.onclick=()=>{settings.theme=b.dataset.theme;saveSettings();settingsFlow()});
   $("#st-sounds").onclick=e=>{settings.sounds=!settings.sounds;saveSettings();e.target.classList.toggle("on",settings.sounds);sndMsg()};
   $("#st-light").onclick=e=>{settings.lightMode=!settings.lightMode;saveSettings();e.target.classList.toggle("on",settings.lightMode);if(settings.lightMode&&camOn)toggleCam()};
-  $("#st-mic").onchange=e=>{settings.micId=e.target.value;saveSettings()};
-  $("#st-cam").onchange=e=>{settings.camId=e.target.value;saveSettings()};
+  $("#st-mic").onchange=async e=>{settings.micId=e.target.value;saveSettings();
+    if(inVoice&&localStream?.getAudioTracks().length){try{const ns=await getMic();const t=ns.getAudioTracks()[0];t.enabled=micOn;
+      const old=localStream.getAudioTracks()[0];localStream.removeTrack(old);old.stop();localStream.addTrack(t);
+      if(sfuPub?.senders.mic)await sfuPub.senders.mic.replaceTrack(t);
+      for(const c of mediaCalls.values()){const sd=c.peerConnection?.getSenders().find(x=>x.track?.kind==="audio");if(sd)await sd.replaceTrack(t)}
+      toast("بُدّل الميكروفون 🎙️")}catch(err){toast(mediaErrorText(err,"mic"))}}};
+  $("#st-cam").onchange=async e=>{settings.camId=e.target.value;saveSettings();
+    if(inVoice&&camOn&&localStream?.getVideoTracks().length){try{const ns=await getCam();const t=ns.getVideoTracks()[0];
+      const old=localStream.getVideoTracks()[0];localStream.removeTrack(old);old.stop();localStream.addTrack(t);
+      if(sfuPub?.senders.camera)await sfuPub.senders.camera.replaceTrack(t);
+      for(const c of mediaCalls.values()){const sd=c.peerConnection?.getSenders().find(x=>x.track?.kind==="video");if(sd)await sd.replaceTrack(t)}
+      renderVoiceStage();toast("بُدّلت الكاميرا 📷")}catch(err){toast(mediaErrorText(err,"cam"))}}};
   $("#st-font").onchange=e=>{settings.font=+e.target.value;saveSettings()};
 }
 function pollFlow(){
@@ -667,7 +1003,7 @@ function showNotes(){
   showModal(`<h2>سبورة الملاحظات 🗒️</h2><p class="muted">ملاحظات مشتركة لكل أعضاء السيرفر.</p>
   <label>ملاحظة جديدة<textarea id="nt-text" rows="2" placeholder="اكتب فكرة أو تذكير…"></textarea></label>
   <div class="row" style="margin:12px 0 18px"><button class="primary" id="nt-add">إضافة للسبورة</button></div>
-  <div>${(cur.notes||[]).map(n=>`<div class="note-item">${esc(n.text)}<br><small>${esc(n.by)} • ${fmtTime(n.ts)}</small> <button data-note-del="${n.id}" style="color:var(--danger)">حذف</button></div>`).join("")||'<p class="muted">السبورة فارغة.</p>'}</div>
+  <div>${(cur.notes||[]).map(n=>`<div class="note-item">${esc(n.text)}<br><small>${esc(n.by)} • ${fmtTime(n.ts)}</small> ${canMod()||n.byId===me.id?`<button data-note-del="${n.id}" style="color:var(--danger)">حذف</button>`:""}</div>`).join("")||'<p class="muted">السبورة فارغة.</p>'}</div>
   <div class="row"><button class="ghost" onclick="closeModal()">إغلاق</button></div>`);
   $("#nt-add").onclick=()=>{const t=$("#nt-text").value.trim();if(!t)return;const note={id:uid(),text:t,by:me.name,ts:Date.now()};cur.notes.unshift(note);saveServers();send({t:"note",note});showNotes()};
   $$("[data-note-del]").forEach(b=>b.onclick=()=>{cur.notes=cur.notes.filter(n=>n.id!==b.dataset.noteDel);saveServers();send({t:"note-del",id:b.dataset.noteDel});showNotes()});
@@ -694,20 +1030,23 @@ function tickFocus(){
   if(focusEnds&&left<=0){clearInterval(focusTimer);focusTimer=null;focusEnds=0;beep(990,.3);setTimeout(()=>beep(990,.3),350);toast("⏰ انتهى التركيز! خذ استراحة")}
 }
 function addChannelFlow(type){
+  if(!canMod())return toast("إنشاء القنوات للمالك والمشرفين فقط");
   showModal(`<h2>قناة ${type==="voice"?"صوتية 🔊":"نصية #"}</h2>
   <label>الاسم<input id="ac-name" maxlength="32" placeholder="${type==="voice"?"مثال: سهرة":"مثال: صور"}"></label>
   <div class="row" style="margin-top:16px"><button class="ghost" onclick="closeModal()">إلغاء</button><button class="primary" id="ac-go">إنشاء</button></div>`);
   $("#ac-go").onclick=()=>{
     const name=$("#ac-name").value.trim(); if(!name)return;
     const chan={id:uid(),name,type,topic:""};
-    cur.channels.push(chan); cur.messages[chan.id]=[]; saveServers(); renderChannels();
-    send({t:"channel-add",chan}); closeModal(); if(type==="text")selectChannel(chan.id);
+    if(isDemo()){cur.channels.push(chan);cur.messages[chan.id]=[];saveServers();renderChannels();if(type==="text")selectChannel(chan.id)}
+    else{send({t:"channel-add",chan});toast("أُرسل إنشاء القناة — تظهر عند تأكيد الخادم")}
+    closeModal();
   };
 }
 
 /* ---------- Composer ---------- */
 function sendChat(text,image=null){
-  if(cur.muted?.[me.id])return toast("أنت مكتوم من المشرفين");
+  if(!curChan.startsWith("dm:")&&!canChat())return toast("أنت ضيف: القراءة فقط حتى يفعّل المالك كتابة الضيوف");
+  if(cur.muted?.[me.id]&&!curChan.startsWith("dm:"))return toast("أنت مكتوم من المشرفين");
   const isDM=curChan.startsWith("dm:");
   const m={id:uid(),chan:isDM?`dm:${[me.id,curChan.slice(3)].sort().join("|")}`:curChan,authorId:me.id,authorName:me.name,authorColor:me.color,text,ts:Date.now(),reactions:{},replyTo:replyTo?{authorName:replyTo.authorName,text:replyTo.text}:null,image};
   if(isDM){
@@ -746,6 +1085,7 @@ $("#rail-home").onclick=showWelcome;
 $("#add-text-ch").onclick=()=>addChannelFlow("text");
 $("#add-voice-ch").onclick=()=>addChannelFlow("voice");
 $("#btn-settings").onclick=settingsFlow;
+{const b=$("#btn-server-settings");if(b)b.onclick=serverSettingsFlow}
 $("#me-chip").onclick=profileFlow;
 $("#btn-mic").onclick=toggleMic; $("#vc-mic").onclick=toggleMic;
 $("#btn-cam").onclick=toggleCam; $("#vc-cam").onclick=toggleCam;
@@ -785,4 +1125,4 @@ const joinCode=new URLSearchParams(location.search).get("join");
 if(joinCode){showWelcome();$("#w-join").textContent="⤵ انضم للسيرفر "+joinCode.toUpperCase();$("#w-join").onclick=()=>{ensureName();$("#welcome").classList.add("hidden");joinFlow(joinCode.toUpperCase())}}
 else if(servers.length&&me.name){openSavedServer(servers[servers.length-1].code)}
 else showWelcome();
-window.__lt={get cur(){return cur},get members(){return members},get inVoice(){return inVoice},sendChat,joinVoice,leaveVoice,startDemo,createServerFlow,joinFlow,selectChannel,handle};
+window.__lt={get cur(){return cur},get members(){return members},get inVoice(){return inVoice},get sfuSubs(){return sfuSubs},get sfuPub(){return sfuPub},get remoteStreams(){return remoteStreams},get voiceError(){return voiceError},myRole,canMod,canAdmin,canChat,canSpeak,sendChat,joinVoice,leaveVoice,toggleCam,toggleMic,startDemo,createServerFlow,joinFlow,selectChannel,handle,send};
