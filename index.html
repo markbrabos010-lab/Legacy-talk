@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Legacy Talk — مجتمعك، صوتك</title>
+<meta name="description" content="Legacy Talk: سيرفرات وقنوات وشات ومكالمات صوت وفيديو من المتصفح.">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body data-theme="dark">
+<div id="app">
+  <!-- Server rail -->
+  <nav id="rail" aria-label="السيرفرات">
+    <button id="rail-home" class="rail-btn logo" title="Legacy Talk" aria-label="الرئيسية">
+      <svg viewBox="0 0 48 48" aria-hidden="true"><path d="M10 8h28a4 4 0 0 1 4 4v18a4 4 0 0 1-4 4H22l-9 8v-8h-3a4 4 0 0 1-4-4V12a4 4 0 0 1 4-4z" fill="currentColor"/><circle cx="17" cy="21" r="3" fill="#0e1420"/><circle cx="24" cy="21" r="3" fill="#0e1420"/><circle cx="31" cy="21" r="3" fill="#0e1420"/></svg>
+    </button>
+    <div class="rail-sep"></div>
+    <div id="rail-servers"></div>
+    <button id="rail-add" class="rail-btn add" title="إنشاء سيرفر" aria-label="إنشاء سيرفر">＋</button>
+    <button id="rail-join" class="rail-btn add" title="انضمام بكود" aria-label="انضمام بكود">⤵</button>
+  </nav>
+
+  <!-- Sidebar -->
+  <aside id="sidebar">
+    <header id="server-head">
+      <div>
+        <h1 id="server-name">Legacy Talk</h1>
+        <button id="invite-chip" title="انسخ كود الدعوة">الكود: <b id="invite-code">—</b> ⧉</button>
+      </div>
+      <span id="conn-dot" class="dot off" title="حالة الاتصال"></span>
+    </header>
+    <div id="conn-banner" class="hidden"></div>
+    <section class="side-sec">
+      <div class="side-title"><span>قنوات نصية</span><button id="add-text-ch" class="mini" title="قناة نصية جديدة" aria-label="قناة نصية جديدة">＋</button></div>
+      <div id="text-channels"></div>
+    </section>
+    <section class="side-sec">
+      <div class="side-title"><span>قنوات صوتية</span><button id="add-voice-ch" class="mini" title="قناة صوتية جديدة" aria-label="قناة صوتية جديدة">＋</button></div>
+      <div id="voice-channels"></div>
+    </section>
+    <section class="side-sec grow">
+      <div class="side-title"><span>الأعضاء</span><span id="member-count" class="muted"></span></div>
+      <div id="members"></div>
+    </section>
+    <footer id="user-panel">
+      <button id="me-chip" title="ملفي">
+        <span id="me-avatar" class="avatar">ع</span>
+        <span class="me-meta"><b id="me-name">ضيف</b><small id="me-status">متصل</small></span>
+      </button>
+      <button id="btn-mic" class="icon-btn" title="الميكروفون (M)" aria-label="كتم الميكروفون">🎙️</button>
+      <button id="btn-cam" class="icon-btn" title="الكاميرا (V)" aria-label="الكاميرا">📷</button>
+      <button id="btn-settings" class="icon-btn" title="الإعدادات" aria-label="الإعدادات">⚙️</button>
+    </footer>
+  </aside>
+
+  <!-- Main -->
+  <main id="main">
+    <header id="chan-head">
+      <button id="btn-menu" class="icon-btn only-mobile" aria-label="القائمة">☰</button>
+      <div class="chan-title"><span id="chan-icon">#</span><b id="chan-name">عام</b><small id="chan-topic"></small></div>
+      <div class="head-actions">
+        <input id="search" type="search" placeholder="ابحث في الرسائل…" aria-label="بحث في الرسائل">
+        <button id="btn-pinned" class="icon-btn" title="المثبتة" aria-label="الرسائل المثبتة">📌</button>
+        <button id="btn-notes" class="icon-btn" title="سبورة الملاحظات" aria-label="سبورة الملاحظات">🗒️</button>
+        <button id="btn-focus" class="icon-btn" title="غرفة التركيز" aria-label="غرفة التركيز">⏱️</button>
+      </div>
+    </header>
+
+    <section id="voice-stage" class="hidden" aria-label="المكالمة">
+      <div id="voice-grid"></div>
+      <div id="voice-bar">
+        <span id="voice-label">قناة صوتية</span>
+        <span id="voice-quality" class="muted"></span>
+        <button id="vc-mic" class="vc-btn" title="كتم (M)">🎙️</button>
+        <button id="vc-deafen" class="vc-btn" title="إصمات (D)">🎧</button>
+        <button id="vc-cam" class="vc-btn" title="كاميرا (V)">📷</button>
+        <button id="vc-screen" class="vc-btn" title="مشاركة شاشة">🖥️</button>
+        <button id="vc-leave" class="vc-btn danger" title="مغادرة المكالمة">📞✕</button>
+      </div>
+    </section>
+
+    <section id="messages" aria-live="polite"></section>
+    <div id="typing" class="hidden"></div>
+    <div id="reply-bar" class="hidden"></div>
+    <form id="composer">
+      <button type="button" id="btn-emoji" class="icon-btn big" title="إيموجي" aria-label="إيموجي">😀</button>
+      <label id="btn-image" class="icon-btn big" title="صورة" aria-label="إرفاق صورة">🖼️<input id="image-input" type="file" accept="image/*" hidden></label>
+      <button type="button" id="btn-poll" class="icon-btn big" title="استطلاع" aria-label="إنشاء استطلاع">📊</button>
+      <textarea id="input" rows="1" placeholder="اكتب رسالة… (Enter للإرسال)" aria-label="اكتب رسالة"></textarea>
+      <button id="btn-send" type="submit" aria-label="إرسال">➤</button>
+      <div id="emoji-pop" class="hidden"></div>
+    </form>
+  </main>
+</div>
+
+<!-- Welcome / home -->
+<div id="welcome" class="overlay hidden">
+  <div class="card welcome-card">
+    <div class="welcome-logo">💬</div>
+    <h2>Legacy Talk</h2>
+    <p class="muted">سيرفرات وقنوات وشات ومكالمات صوت وفيديو — من متصفحك، بدون تثبيت.</p>
+    <label>اسمك<input id="w-name" maxlength="24" placeholder="مثال: علي"></label>
+    <div class="color-row" id="w-colors" aria-label="لون الأفاتار"></div>
+    <div class="welcome-actions">
+      <button id="w-create" class="primary">＋ أنشئ سيرفري</button>
+      <button id="w-join" class="ghost">⤵ انضم بكود</button>
+      <button id="w-demo" class="ghost">▶ جرّب فوراً (تجربة محلية)</button>
+    </div>
+    <div id="w-servers"></div>
+    <p class="tiny muted">الشات والمكالمات على Cloudflare Realtime، ورسائلك محفوظة أيضاً على جهازك.</p>
+  </div>
+</div>
+
+<!-- Generic modal -->
+<div id="modal" class="overlay hidden"><div class="card" id="modal-card"></div></div>
+<div id="toasts" aria-live="polite"></div>
+
+<script src="peerjs.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
