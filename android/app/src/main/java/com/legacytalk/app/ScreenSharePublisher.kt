@@ -130,7 +130,13 @@ class ScreenSharePublisher(
                             announce() // re-announce after a reconnect
                         }
                     }
-                    "error" -> fail("ما قدرنا ندخل السيرفر لمشاركة الشاشة — تأكد أنك داخل السيرفر وحاول مجدداً")
+                    "error" -> fail(when (data.optString("text")) {
+                        "companion-guest" -> "أنت ضيف بهذه الهوية: استماع فقط — اطلب من المالك ترقيتك لعضو أو تفعيل تكلم الضيوف، أو استعد هويتك من الإعدادات ← نقل الهوية"
+                        "companion-no-token", "companion-bad-token" -> "انتهت جلسة السيرفر — اطلع من القناة الصوتية وادخلها من جديد، بعدين شارك الشاشة"
+                        "companion-mismatch" -> "هوية المشاركة لا تطابق عضويتك في السيرفر — أعد فتح السيرفر وحاول مجدداً"
+                        "no-server" -> "ما لقينا هذا السيرفر — تأكد أنك داخل السيرفر الصحيح وحاول مجدداً"
+                        else -> "ما قدرنا ندخل السيرفر لمشاركة الشاشة — تأكد أنك داخل السيرفر وحاول مجدداً"
+                    })
                     "toast" -> {
                         val msg = data.optString("text")
                         if (msg.isNotBlank() && !sharing) fail(msg)

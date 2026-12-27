@@ -535,9 +535,8 @@ class MainActivity : Activity() {
         val js = "window.__legacyAndroidScreenState && window.__legacyAndroidScreenState(" +
             JSONObject.quote(state) + "," + JSONObject.quote(message) + ")"
         webView.evaluateJavascript(js, null)
-        if (state == "error" || state == "denied") {
-            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-        }
+        // No native Toast here: the web handler shows ONE message in the
+        // voice alert (with retry). Toast+banner duplication confused users.
     }
 
     // ---- JS bridge (contract documented in Models.kt) ----
@@ -604,7 +603,7 @@ class MainActivity : Activity() {
         fun isScreenSharing(): Boolean = ScreenShareState.sharing
 
         @JavascriptInterface
-        fun appVersion(): String = "1.0"
+        fun appVersion(): String = "1.1"
     }
 
     /**
@@ -627,13 +626,13 @@ class MainActivity : Activity() {
                 box.appendChild(d); setTimeout(function(){ d.remove(); }, 4200);
               }
               window.__legacyAndroidScreenState = function(state, message){
-                var btn = document.getElementById('vc-screen');
+                var btn = document.getElementById('vc-share');
                 var label = btn && btn.querySelector('.vc-label');
                 if (label) label.textContent = (state === 'sharing' || state === 'starting') ? 'إيقاف' : 'شاشة';
                 if (message) toast(message);
               };
               document.addEventListener('click', function(ev){
-                var btn = ev.target.closest && ev.target.closest('#vc-screen');
+                var btn = ev.target.closest && ev.target.closest('#vc-share');
                 if (!btn || !window.LegacyAndroid) return;
                 var lt = window.__lt;
                 if (!lt || !lt.inVoice || !lt.cur) return; // let the web explain
@@ -649,7 +648,8 @@ class MainActivity : Activity() {
                   channelId: lt.inVoice,
                   memberId: me.id || '',
                   name: me.name || '',
-                  workerUrl: 'https://legacy-talk-rtc.aliyaser2000aa.workers.dev'
+                  workerUrl: 'https://legacy-talk-rtc.aliyaser2000aa.workers.dev',
+                  sfuToken: lt.sfuToken || null
                 }));
                 if (!ok) toast('تعذّر بدء مشاركة الشاشة من التطبيق');
               }, true);

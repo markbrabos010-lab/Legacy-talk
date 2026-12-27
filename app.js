@@ -21,7 +21,7 @@ let typingUsers=new Map();
 let replyTo=null, searchQ="";
 let localStream=null, screenStream=null, micOn=true, camOn=false, inVoice=null;
 let mediaCalls=new Map(); let sfuMode=false, sfuPub=null, sfuSubs=new Map(); // memberId -> sub {pc,sessionId,epoch,pubSession,tracks:Set,stream,retry}
-let sfuToken=null, voiceEpoch=null, subAttempts=new Map(), voiceJoining=false, voiceError="", remoteStreams=new Map(); // memberId -> MediaStream (persistent across re-renders)
+let sfuToken=null, screenState="", screenMsg="", voiceEpoch=null, subAttempts=new Map(), voiceJoining=false, voiceError="", remoteStreams=new Map(); // memberId -> MediaStream (persistent across re-renders)
 let wsWanted=false, wsRetryMs=1000, wsRetryTimer=null, kicked=false;
 let analysers=new Map();                           // key -> {analyser,data}
 let audioCtx=null, focusTimer=null, focusEnds=0;
@@ -31,7 +31,8 @@ function saveServers(){store.set("lt_servers",servers.slice(-12))}
 function saveMe(){store.set("lt_me",me)}
 function saveSettings(){store.set("lt_settings",settings);applySettings()}
 function applySettings(){document.body.dataset.theme=settings.theme;document.documentElement.style.setProperty("--fs",settings.font+"px")}
-function toast(t){const d=document.createElement("div");d.className="toast";d.textContent=t;$("#toasts").appendChild(d);setTimeout(()=>d.remove(),3600)}
+let lastToast="",lastToastAt=0;
+function toast(t){if(!t)return;const now=Date.now();if(t===lastToast&&now-lastToastAt<4000)return;lastToast=t;lastToastAt=now;const d=document.createElement("div");d.className="toast";d.textContent=t;$("#toasts").appendChild(d);setTimeout(()=>d.remove(),3600)}
 function beep(f=880,d=.09,type="sine",g=.05){if(!settings.sounds)return;try{audioCtx=audioCtx||new (window.AudioContext||window.webkitAudioContext)();const o=audioCtx.createOscillator(),gn=audioCtx.createGain();o.type=type;o.frequency.value=f;gn.gain.setValueAtTime(g,audioCtx.currentTime);gn.gain.exponentialRampToValueAtTime(.0001,audioCtx.currentTime+d);o.connect(gn).connect(audioCtx.destination);o.start();o.stop(audioCtx.currentTime+d)}catch{}}
 const sndMsg=()=>beep(920,.08), sndJoin=()=>{beep(660,.1);setTimeout(()=>beep(990,.12),110)}, sndLeave=()=>beep(440,.14);
 function fmtTime(ts){const d=new Date(ts);return d.toLocaleTimeString("ar",{hour:"numeric",minute:"2-digit"})}
@@ -229,6 +230,7 @@ function handle(data,fromId,conn){
     case "role":{ cur.roles[data.id]=normRole(data.role);const m=members.get(data.id);if(m)m.role=normRole(data.role);saveServers();renderMembers();renderChannels();if(curChan)selectChannel(curChan);if(data.id===me.id)toast("رتبتك الآن: "+roleName(data.role));break }
     case "mute":{ cur.muted=cur.muted||{};cur.muted[data.id]=data.muted;saveServers();toast(data.id===me.id?(data.muted?"تم كتمك من المشرفين":"تم فك كتمك"):"");break }
     case "kick":{ if(data.id===me.id){kicked=true;toast("تم طردك من السيرفر");setConn("off","تم طردك من هذا السيرفر.");destroyPeer()} break }
+    case "token":{ if(data.token)sfuToken=data.token; break }
     case "toast":{ toast(data.text); break }
     case "error":{ if(data.text==="no-server")setConn("off","ما لقينا سيرفر بهذا الكود."); break }
     case "voice-state":{ const m=members.get(data.from);if(m){m.voiceChan=data.chan;m.micOn=data.micOn;m.camOn=data.camOn;m.sfuSession=data.sfuSession||null;m.tracks=data.tracks||[];m.epoch=data.epoch||null;
@@ -517,7 +519,7 @@ function leaveVoice(silent=false){
   sfuMode=false; voiceError="";
   localStream?.getTracks().forEach(t=>t.stop()); localStream=null;
   screenStream?.getTracks().forEach(t=>t.stop()); screenStream=null;
-  try{window.LegacyAndroid?.stopScreenShare?.()}catch{}
+  try{window.LegacyAndroid?.stopScreenShare?.()}catch{} screenState="";screenMsg="";
   inVoice=null; camOn=false; voiceEpoch=null;
   const m=members.get(me.id); if(m){m.voiceChan=null;m.camOn=false;m.sfuSession=null;m.tracks=[]}
   if(was&&!silent){send({t:"voice-state",from:me.id,chan:null,micOn,camOn:false,sfuSession:null,tracks:[],epoch:null});sndLeave()}
@@ -567,9 +569,16 @@ function renderVoiceStage(){
     let tile=existing.get(m.id);
     if(!tile){
       tile=document.createElement("div");tile.className="tile";tile.dataset.id=m.id;
-      tile.innerHTML=`<div class="tile-avatar" style="background:${esc(m.color)}">${esc((m.name||"؟")[0])}</div><span class="tile-name"></span>`;
+      tile.innerHTML=`<div class="tile-avatar" style="background:${esc(m.color)}">${esc((m.name||"؟")[0])}</div><span class="tile-status hidden"></span><span class="tile-name"></span>`;
     }
     tile.querySelector(".tile-name").textContent=`${m.micOn===false?"🔇 ":""}${m.name}${m.id===me.id?" (أنت)":""}`;
+    const st=tile.querySelector(".tile-status");
+    if(st){const isScreen=m.companionOf||String(m.id).endsWith("-screen")||(m.tracks||[]).includes("screen");
+      const live=remoteStreams.get(m.id)?.getVideoTracks().some(t=>t.readyState==="live");
+      const txt=m.id===me.id&&screenState==="starting"?"⏳ جارٍ بدء مشاركة شاشتك…"
+        :m.id===me.id&&screenState==="sharing"?"🖥️ تشارك شاشتك الآن"
+        :isScreen&&!live?"⏳ جارٍ تحميل الشاشة…":"";
+      st.textContent=txt;st.classList.toggle("hidden",!txt)}
     grid.appendChild(tile);
     if(m.id===me.id){
       if(localStream&&(screenStream||localStream.getVideoTracks().length)){
@@ -583,12 +592,15 @@ function renderVoiceStage(){
     }else attachRemote(tile,m.id);
   }
   let bar=$("#voice-alert");
-  if(voiceJoining||voiceError||soundBlocked){
+  if(voiceJoining||voiceError||soundBlocked||screenState==="starting"||screenState==="error"){
     if(!bar){bar=document.createElement("div");bar.id="voice-alert";stage.insertBefore(bar,$("#voice-bar"))}
-    bar.innerHTML=voiceJoining?`⏳ جارٍ الاتصال بالمكالمة…`
+    bar.innerHTML=screenState==="starting"?`⏳ جارٍ بدء مشاركة الشاشة… اسمح بالالتقاط من نافذة النظام`
+      :screenState==="error"?`⚠️ ${esc(screenMsg||"تعذّرت مشاركة الشاشة")} <button id="vc-screen-retry" class="ghost small">إعادة المحاولة</button>`
+      :voiceJoining?`⏳ جارٍ الاتصال بالمكالمة…`
       :voiceError?`⚠️ ${esc(voiceError)} <button id="vc-retry" class="ghost small">إعادة المحاولة</button>`
       :`🔇 المتصفح منع تشغيل الصوت تلقائياً <button id="vc-unlock" class="ghost small">تشغيل الصوت</button>`;
     const r=$("#vc-retry"); if(r)r.onclick=retryVoice;
+    const sr=$("#vc-screen-retry"); if(sr)sr.onclick=()=>{screenState="";screenMsg="";shareScreen()};
     const u=$("#vc-unlock"); if(u)u.onclick=()=>{soundBlocked=false;$$("#voice-grid video").forEach(v=>{if(v.srcObject!==localStream){v.muted=settings.deafen;playSafe(v)}});renderVoiceStage()};
   }else if(bar)bar.remove();
   updateQuality();
@@ -664,19 +676,38 @@ async function publishCameraTrack(){
     else c.peerConnection?.addTrack(track,localStream);
   }
 }
+function setScreenState(state,message){
+  screenState=state||""; screenMsg=message||"";
+  const btn=$("#vc-share"); const label=btn?.querySelector(".vc-label");
+  if(label)label.textContent=(state==="sharing"||state==="starting")?"إيقاف":"شاشة";
+  if(btn)btn.classList.toggle("on",state==="sharing"||state==="starting");
+  if(message&&(state==="sharing"||state==="denied"))toast(message);
+  renderVoiceStage();
+}
+// Native APK reports here. Defined non-writable so the old APK's injected shim
+// cannot replace it (that shim also intercepted #vc-screen and sent the share
+// context WITHOUT the room token, so the Worker rejected the companion with
+// bad-companion — the button is now #vc-share and this handler owns the UI:
+// one message, in the voice alert with a retry, never toast+banner duplicates).
+try{Object.defineProperty(window,"__legacyAndroidScreenState",{value:(state,message)=>setScreenState(state,message),writable:false,configurable:false})}catch{window.__legacyAndroidScreenState=(s,m)=>setScreenState(s,m)}
 async function shareScreen(){
   if(!inVoice)return toast("لسه ما دخلت مكالمة — اختر قناة صوتية أولاً، بعدين شارك شاشتك");
-  if(!canSpeak())return toast("أنت ضيف: استماع فقط 🎧 — اطلب من المشرف ترقيتك لعضو عشان تشارك");
-  // Android app bridge: the native side owns MediaProjection capture + publishing.
-  // Contract: startScreenShare(contextJson) -> return false to fall back to the web path,
-  // anything else (or a resolved promise) means the app took over. See report for context shape.
   const bridge=window.LegacyAndroid;
+  if(bridge&&(screenState==="sharing"||screenState==="starting"||bridge.isScreenSharing?.())){
+    try{bridge.stopScreenShare()}catch{}
+    setScreenState("stopped","أوقفت مشاركة الشاشة"); return;
+  }
+  if(screenStream){screenStream.getTracks().forEach(t=>t.stop());screenStream=null;announceVoice();renderVoiceStage();return}
+  if(!canSpeak())return toast("أنت ضيف بهذه الهوية: استماع فقط 🎧 — اطلب من المالك ترقيتك لعضو أو تفعيل «تكلم الضيوف»، أو استعد هويتك من الإعدادات ← نقل الهوية");
   if(bridge&&typeof bridge.startScreenShare==="function"){
+    if(!sfuToken)return setScreenState("error","انتهت جلسة السيرفر — اطلع من القناة الصوتية وادخلها من جديد، بعدين شارك الشاشة");
     try{
-      const ctx={serverCode:cur?.code||null,channelId:inVoice,memberId:me.id,name:me.name,role:myRole(),workerUrl:RTC_WORKER,sfuToken:sfuToken||null};
+      const ctx={serverCode:cur?.code||null,channelId:inVoice,memberId:me.id,name:me.name,role:myRole(),workerUrl:RTC_WORKER,sfuToken};
+      setScreenState("starting","");
       const r=await bridge.startScreenShare(JSON.stringify(ctx));
-      if(r!==false){toast("جارٍ بدء مشاركة الشاشة من التطبيق 🖥️");return}
-    }catch{return toast("تعذّر بدء مشاركة الشاشة من التطبيق — حاول مرة ثانية أو حدّث التطبيق")}
+      if(r!==false)return;
+      setScreenState("","");
+    }catch{return setScreenState("error","تعذّر بدء مشاركة الشاشة من التطبيق — حدّث التطبيق وحاول مجدداً")}
   }
   if(!navigator.mediaDevices?.getDisplayMedia)return toast("مشاركة الشاشة غير مدعومة في هذا المتصفح — جرّب Chrome على كمبيوتر، أو تطبيق Legacy Talk");
   try{
@@ -983,6 +1014,8 @@ async function settingsFlow(){
   <label>الميكروفون<select id="st-mic">${opt(mics,settings.micId)}</select></label>
   <label>الكاميرا<select id="st-cam">${opt(cams,settings.camId)}</select></label>
   <label>حجم الخط<select id="st-font">${[15,16,18,20].map(n=>`<option ${settings.font===n?"selected":""}>${n}</option>`).join("")}</select></label>
+  <h3>نقل الهوية 🔑</h3><p class="muted">هويتك ورتبتك (مالك/مشرف) محفوظة في هذا الجهاز. انسخ رمز النقل والصقه في التطبيق أو جهازك الثاني عشان ترجع بنفس الهوية والرتبة. لا ترسله لأحد.</p>
+  <div class="row"><button class="ghost" id="st-id-copy">نسخ رمز هويتي</button><button class="ghost" id="st-id-paste">استعادة هوية من رمز</button></div>
   <h3>اختصارات</h3><p class="muted" style="line-height:2"><span class="kbd">M</span> كتم &nbsp;<span class="kbd">V</span> كاميرا &nbsp;<span class="kbd">D</span> إصمات &nbsp;<span class="kbd">Enter</span> إرسال</p>
   <div class="row" style="margin-top:16px"><button class="primary" onclick="closeModal()">تم</button></div>`);
   $$("#modal .theme-opt").forEach(b=>b.onclick=()=>{settings.theme=b.dataset.theme;saveSettings();settingsFlow()});
@@ -1001,6 +1034,13 @@ async function settingsFlow(){
       for(const c of mediaCalls.values()){const sd=c.peerConnection?.getSenders().find(x=>x.track?.kind==="video");if(sd)await sd.replaceTrack(t)}
       renderVoiceStage();toast("بُدّلت الكاميرا 📷")}catch(err){toast(mediaErrorText(err,"cam"))}}};
   $("#st-font").onchange=e=>{settings.font=+e.target.value;saveSettings()};
+  $("#st-id-copy").onclick=async()=>{const code=btoa(unescape(encodeURIComponent(JSON.stringify(me))));
+    try{await navigator.clipboard.writeText(code);toast("نُسخ رمز هويتك 🔑 الصقه في جهازك الثاني من الإعدادات")}catch{prompt("انسخ رمز هويتك:",code)}};
+  $("#st-id-paste").onclick=()=>{const code=prompt("الصق رمز الهوية من جهازك الأول:");if(!code)return;
+    try{const o=JSON.parse(decodeURIComponent(escape(atob(code.trim()))));
+      if(!o.id||!o.name)throw 0;
+      me={...me,...o};saveMe();toast("رجعت هويتك ✅ أعد فتح السيرفر عشان تظهر رتبتك");closeModal();location.reload();
+    }catch{toast("الرمز غير صحيح — انسخه كاملاً من الجهاز الأول وحاول مجدداً")}};
 }
 function pollFlow(){
   showModal(`<h2>استطلاع جديد 📊</h2>
@@ -1110,7 +1150,7 @@ $("#me-chip").onclick=profileFlow;
 $("#btn-mic").onclick=toggleMic; $("#vc-mic").onclick=toggleMic;
 $("#btn-cam").onclick=toggleCam; $("#vc-cam").onclick=toggleCam;
 $("#vc-deafen").onclick=toggleDeafen;
-$("#vc-screen").onclick=shareScreen;
+$("#vc-share").onclick=shareScreen;
 $("#vc-leave").onclick=()=>leaveVoice();
 $("#btn-pinned").onclick=showPinned;
 $("#btn-notes").onclick=showNotes;
@@ -1198,4 +1238,4 @@ const joinCode=new URLSearchParams(location.search).get("join");
 if(joinCode){showWelcome();$("#w-join").textContent="⤵ انضم للسيرفر "+joinCode.toUpperCase();$("#w-join").onclick=()=>{ensureName();$("#welcome").classList.add("hidden");joinFlow(joinCode.toUpperCase())}}
 else if(servers.length&&me.name){openSavedServer(servers[servers.length-1].code)}
 else showWelcome();
-window.__lt={get cur(){return cur},get members(){return members},get inVoice(){return inVoice},get sfuSubs(){return sfuSubs},get sfuPub(){return sfuPub},get remoteStreams(){return remoteStreams},get voiceError(){return voiceError},myRole,canMod,canAdmin,canChat,canSpeak,sendChat,joinVoice,leaveVoice,toggleCam,toggleMic,startDemo,createServerFlow,joinFlow,selectChannel,handle,send,setMobileView,shareScreen,isMobile};
+window.__lt={get cur(){return cur},get members(){return members},get inVoice(){return inVoice},get sfuSubs(){return sfuSubs},get sfuPub(){return sfuPub},get remoteStreams(){return remoteStreams},get voiceError(){return voiceError},get sfuToken(){return sfuToken},get screenState(){return screenState},myRole,canMod,canAdmin,canChat,canSpeak,sendChat,joinVoice,leaveVoice,toggleCam,toggleMic,startDemo,createServerFlow,joinFlow,selectChannel,handle,send,setMobileView,shareScreen,isMobile};

@@ -57,7 +57,7 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (request.method === "OPTIONS") return new Response(null, { headers: CORS });
-    if (url.pathname === "/health") return json({ ok: true, service: "legacy-talk-rtc", version: 3, sfu: !!env.SFU_APP_ID, turn: !!env.TURN_KEY_ID });
+    if (url.pathname === "/health") return json({ ok: true, service: "legacy-talk-rtc", version: 4, sfu: !!env.SFU_APP_ID, turn: !!env.TURN_KEY_ID });
 
     const roomMatch = url.pathname.match(/^\/room\/([A-Za-z0-9-]{4,16})$/);
     if (roomMatch) {
@@ -130,6 +130,11 @@ export class Room {
     for (const [ws, m] of this.sessions) if (m.id === memberId) { try { ws.send(JSON.stringify(obj)); } catch {} }
   }
   deny(ws, text) { try { ws.send(JSON.stringify({ t: "toast", text })); } catch {} }
+  async refreshTokens() {
+    for (const [ws, m] of this.sessions) {
+      try { ws.send(JSON.stringify({ t: "token", token: await issueToken(this.env, { room: this.code, member: m.id, role: m.role, speak: this.canSpeak(m) }) })); } catch {}
+    }
+  }
   canChat(m) { return !m.companionOf && (rank(m.role) >= 2 || this.server.guestChat); }
   canSpeak(m) { return !!m.companionOf || rank(m.role) >= 2 || this.server.guestSpeak; }
   async fetch(request) {
@@ -170,13 +175,20 @@ export class Room {
       // track in voice; chat/admin actions are rejected below.
       let companionOf = null;
       if (data.companionToken || data.companionOf) {
+        // Detailed rejection reasons so the app can tell the user exactly
+        // what to do (root cause 2026-12-27: old APK shim sent no token).
+        const fail = (code) => ws.send(JSON.stringify({ t: "error", text: code }));
+        if (!data.companionToken) { fail("companion-no-token"); return; }
         const auth = await verifyTokenValue(this.env, String(data.companionToken || ""));
-        if (!auth || auth.room !== this.code || !auth.speak || auth.member !== data.companionOf || data.me.id !== data.companionOf + "-screen") {
-          ws.send(JSON.stringify({ t: "error", text: "bad-companion" })); return;
-        }
+        if (!auth) { fail("companion-bad-token"); return; }
+        if (auth.room !== this.code || auth.member !== data.companionOf || data.me.id !== data.companionOf + "-screen") { fail("companion-mismatch"); return; }
+        // Re-check speak against CURRENT role/settings, not only the token:
+        // a promotion or guestSpeak toggle after welcome must take effect.
+        const curRole = data.companionOf === this.server.ownerId ? "owner" : normRole(this.server.roles[data.companionOf] || this.server.defaultRole);
+        if (!(rank(curRole) >= 2 || this.server.guestSpeak)) { fail("companion-guest"); return; }
         companionOf = data.companionOf;
       }
-      const role = companionOf ? "member" : data.me.id === this.server.ownerId ? "owner" : normRole(this.server.roles[data.me.id] || this.server.defaultRole);
+      const role = companionOf ? (companionOf === this.server.ownerId ? "owner" : normRole(this.server.roles[companionOf] || this.server.defaultRole)) : data.me.id === this.server.ownerId ? "owner" : normRole(this.server.roles[data.me.id] || this.server.defaultRole);
       const member = { id: data.me.id, name: String(data.me.name || "ضيف").slice(0, 24), color: data.me.color, status: data.me.status, presence: data.me.presence, role, companionOf, voiceChan: null, micOn: false, camOn: false, sfuSession: null, tracks: [], epoch: null };
       this.sessions.set(ws, member);
       const token = await issueToken(this.env, { room: this.code, member: member.id, role, speak: this.canSpeak(member) });
@@ -268,6 +280,7 @@ export class Room {
         if (["member", "guest"].includes(data.defaultRole)) srv.defaultRole = data.defaultRole;
         await this.save();
         this.broadcast({ t: "server-settings", guestChat: srv.guestChat, guestSpeak: srv.guestSpeak, defaultRole: srv.defaultRole });
+        await this.refreshTokens();
         return;
       }
       case "role": {
@@ -283,6 +296,7 @@ export class Room {
         await this.save();
         this.broadcast({ t: "role", id: data.id, role: newRole });
         this.broadcast({ t: "presence", members: this.members() });
+        await this.refreshTokens();
         return;
       }
       case "mute": case "kick": {
